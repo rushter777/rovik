@@ -333,49 +333,143 @@ class TestRouting(unittest.TestCase):
 
     def test_chat_hard_prompt_blocked_when_esc_disabled(self):
         posted_urls = []
+        egress_urls = []
         logged_recs = []
 
         def fake_post(url, payload, headers, timeout_s=300):
             posted_urls.append(url)
             return {"choices": [{"message": {"content": "should not happen"}}]}
 
+        def spy_urlopen(req, timeout=600):
+            # Fail-closed transport spy: record every direct urlopen and
+            # refuse to do real network work inside the test.
+            egress_urls.append(req.full_url)
+            raise ConnectionError("no network in tests")
+
         # ESC_ENABLED defaults to False (ROVIK_ESC_ENABLED unset → opt-out).
         self.assertFalse(proxy.ESC_ENABLED)
         req = _FakeRequest({"messages": [{"role": "user", "content": "Design distributed consensus"}], "stream": False})
         with unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
                 unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=spy_urlopen), \
                 unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
             resp = asyncio.run(proxy.chat(req))
 
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(posted_urls, [])  # nothing sent anywhere
+        self.assertNotIn(proxy.ESC_URL, egress_urls)  # no direct transport egress either
         body = json.loads(resp.body.decode("utf-8"))
         self.assertIn("ROVIK_ESC_ENABLED=0", body["error"]["message"])
         self.assertEqual(logged_recs[0]["rule"], "frontier-disabled")
         self.assertEqual(logged_recs[0]["routed_to"], "blocked")
 
+    def test_chat_streaming_hard_prompt_blocked_when_esc_disabled(self):
+        # A streaming hard prompt must 503 BEFORE any SSE relay starts —
+        # consume the response while the transport spy is active.
+        egress_urls = []
+        logged_recs = []
+
+        def spy_urlopen(req, timeout=600):
+            egress_urls.append(req.full_url)
+            raise ConnectionError("no network in tests")
+
+        self.assertFalse(proxy.ESC_ENABLED)
+        req = _FakeRequest({"messages": [{"role": "user", "content": "Design distributed consensus"}], "stream": True})
+        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
+                unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=spy_urlopen), \
+                unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+            resp = asyncio.run(proxy.chat(req))
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(egress_urls, [])  # no transport egress at all
+        self.assertIn("ROVIK_ESC_ENABLED=0", json.loads(resp.body.decode("utf-8"))["error"]["message"])
+
     def test_chat_local_error_blocked_when_esc_disabled(self):
         posted_urls = []
+        egress_urls = []
         logged_recs = []
 
         def fake_post(url, payload, headers, timeout_s=300):
             posted_urls.append(url)
             raise ConnectionError("local server down")
 
+        def spy_urlopen(req, timeout=600):
+            egress_urls.append(req.full_url)
+            raise ConnectionError("no network in tests")
+
         self.assertFalse(proxy.ESC_ENABLED)
         req = _FakeRequest({"messages": [{"role": "user", "content": "Say hello"}], "stream": False})
         with unittest.mock.patch.object(proxy, "_judge", return_value=(0.1, False, "laya")), \
                 unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=spy_urlopen), \
                 unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
             resp = asyncio.run(proxy.chat(req))
 
         self.assertEqual(resp.status_code, 503)
         self.assertEqual(posted_urls, [proxy.LOCAL_URL])  # local tried, frontier never
+        self.assertNotIn(proxy.ESC_URL, egress_urls)
         body = json.loads(resp.body.decode("utf-8"))
         self.assertIn("ROVIK_ESC_ENABLED=0", body["error"]["message"])
         self.assertIn("local server down", body["error"]["message"])
         self.assertEqual(logged_recs[0]["rule"], "local-failed-frontier-disabled")
         self.assertEqual(logged_recs[0]["routed_to"], "blocked")
+
+    def test_body_cap_rejects_oversized_content_length_header(self):
+        class _HdrRequest:
+            def __init__(self, headers):
+                self.headers = headers
+
+            async def json(self):
+                raise AssertionError("body should never be read past the header check")
+
+        req = _HdrRequest({"content-length": str(1024 * 1024 * 1024)})
+        with unittest.mock.patch.object(proxy, "MAX_BODY_BYTES", 1024):
+            resp = asyncio.run(proxy.chat(req))
+        self.assertEqual(resp.status_code, 413)
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertIn("exceeds", body["error"]["message"])
+
+    def test_body_cap_counts_actual_bytes_without_content_length(self):
+        # No Content-Length header → the cap must still bind on real bytes.
+        payload = {"messages": [{"role": "user", "content": "hi"}]}
+        raw = json.dumps(payload).encode()
+
+        class _StreamRequest:
+            headers = {}
+
+            async def json(self):
+                raise AssertionError("stub with a stream should not need json()")
+
+            async def stream(self):
+                # 4KB of padding + payload: far over the patched 64-byte cap.
+                yield b"x" * 4096
+                yield raw
+
+            def __init__(self):
+                pass
+
+        req = _StreamRequest()
+        with unittest.mock.patch.object(proxy, "MAX_BODY_BYTES", 64):
+            resp = asyncio.run(proxy.chat(req))
+        self.assertEqual(resp.status_code, 413)
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertIn("ROVIK_MAX_BODY_MB", body["error"]["message"])
+
+    def test_stats_never_exposes_task_excerpts(self):
+        recs = [{"decision": "local", "task": "SECRET user text", "p_hard": 0.1},
+                {"decision": "escalate", "p_hard": 0.9}]
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".jsonl", delete=False) as tf:
+            for r in recs:
+                tf.write(json.dumps(r) + "\n")
+            log_path = tf.name
+        try:
+            with unittest.mock.patch.object(proxy, "LOG_FILE", log_path):
+                out = proxy.stats()
+        finally:
+            os.unlink(log_path)
+        for r in out["recent"]:
+            self.assertNotIn("task", r)
+            self.assertNotIn("SECRET", json.dumps(r))
 
     def test_chat_frontier_401_fails_loudly_with_upstream_body_and_key_hint(self):
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:

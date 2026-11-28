@@ -16,6 +16,7 @@ checkpoints
 *.pid
 rovik.env
 rovik.docker.env
+.env
 # Private corpus — never enters the build context or any image layer.
 data/real/
 __pycache__

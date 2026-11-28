@@ -40,8 +40,9 @@ services:
       ROVIK_FALLBACK_ROUTE: local
       # Frontier (cloud) calls are OPT-IN and OFF by default: hard prompts,
       # judge failures and local failures all fail loud and local instead of
-      # spending money. Set "1" only if you actually want paid escalation.
-      ROVIK_ESC_ENABLED: "0"
+      # spending money. Interpolated so `ROVIK_ESC_ENABLED=1` in the shell
+      # (or a Compose override file) can enable it deliberately.
+      ROVIK_ESC_ENABLED: ${ROVIK_ESC_ENABLED:-0}
       # Small local model => lower the escalation cutoff (README: 0.5-0.6).
       LAYA_THRESH_HARD: ${LAYA_THRESH_HARD:-0.55}
       LAYA_THRESH_TOOLS: ${LAYA_THRESH_TOOLS:-0.5}

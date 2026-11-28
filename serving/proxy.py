@@ -117,6 +117,36 @@ MAX_BODY_BYTES = int(
     float(os.environ.get("ROVIK_MAX_BODY_MB", "16")) * 1024 * 1024
 )
 
+
+class _BodyTooLarge(Exception):
+    """Request body exceeded MAX_BODY_BYTES while being read."""
+
+
+async def _read_payload(request):
+    """Read the JSON payload, enforcing the byte cap on actual bytes received.
+
+    Content-Length is checked early in chat() for cheap rejection, but a
+    missing or lying header must not bypass the limit: when the request
+    exposes a body stream, we count bytes as they arrive and refuse to
+    buffer (or parse) more than MAX_BODY_BYTES. Test stubs without a
+    stream fall back to request.json().
+    """
+    stream = getattr(request, "stream", None)
+    if callable(stream):
+        buf = bytearray()
+        async for chunk in stream():
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            buf.extend(chunk)
+            if len(buf) > MAX_BODY_BYTES:
+                raise _BodyTooLarge(len(buf))
+        if buf:
+            try:
+                return json.loads(bytes(buf))
+            except ValueError:
+                return await request.json()
+    return await request.json()
+
 ESC_FAILURE_POLICY = "fail-loud"
 
 
@@ -436,7 +466,16 @@ async def chat(request: Request):
                            f"{MAX_BODY_BYTES}-byte limit (ROVIK_MAX_BODY_MB)",
                 "type": "proxy_error"}},
             status_code=413)
-    payload = await request.json()
+    try:
+        payload = await _read_payload(request)
+    except _BodyTooLarge as e:
+        return JSONResponse(
+            {"error": {
+                "message": f"rovik proxy: request body exceeded the "
+                           f"{MAX_BODY_BYTES}-byte limit (ROVIK_MAX_BODY_MB) "
+                           f"while reading {e.args[0]} bytes",
+                "type": "proxy_error"}},
+            status_code=413)
     messages = payload.get("messages") or []
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
@@ -473,7 +512,8 @@ async def chat(request: Request):
                 {"error": {
                     "message": "rovik proxy: frontier escalation is disabled "
                                "(ROVIK_ESC_ENABLED=0); this request was not sent "
-                               "to any cloud endpoint",
+                               "to the frontier route (judge and local-model URLs "
+                               "still receive what they are configured to)",
                     "type": "proxy_error"}},
                 status_code=503)
 
@@ -516,7 +556,7 @@ async def chat(request: Request):
                             "message": f"rovik proxy: local model failed "
                                        f"({str(e)[:120]}) and frontier escalation "
                                        f"is disabled (ROVIK_ESC_ENABLED=0); nothing "
-                                       f"was sent to any cloud endpoint",
+                                       f"was sent to the frontier route",
                             "type": "proxy_error"}},
                         status_code=503)
                 rec["rule"] = "local-failed-escalate"
@@ -677,7 +717,12 @@ def stats():
         "savings_usd_est": round(savings, 4),
         "price_per_mtok_assumed": PRICE_PER_MTOK,
         "basis": "savings = tokens answered locally x frontier price; usage captured from upstream responses",
-        "recent": routed[-10:],
+        # Belt-and-suspenders: old logs written before the excerpt default
+        # may still carry a "task" field — never surface it in public stats.
+        "recent": [
+            {k: v for k, v in r.items() if k not in ("task",)}
+            for r in routed[-10:]
+        ],
     }
 
 

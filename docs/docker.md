@@ -57,9 +57,13 @@ Harness containers *outside* this compose file need to join the network
 6. **`ROVIK_FALLBACK_ROUTE=local`** (default, set it explicitly anyway) — a
    *judge* failure routes local instead of escalating.
 7. **`ROVIK_ESC_ENABLED=0` — frontier calls are opt-in (default off)** —
-   hard prompts, judge failures, *and local-model failures* all fail loud
-   and local (HTTP 503) instead of touching the paid tier. No request ever
-   leaves for the frontier endpoint unless you set this to `1`.
+   hard prompts and local-model failures fail loud and local (HTTP 503)
+   instead of touching the paid tier. A *judge* outage routes by
+   `ROVIK_FALLBACK_ROUTE` (default local — a local answer, not 503). This
+   is a frontier-route switch, not an outbound firewall: the judge and
+   local-model URLs receive whatever they are configured to receive. Opt
+   in from the shell (`ROVIK_ESC_ENABLED=1 docker compose up -d`) — the
+   stock Compose literal does not read `env_file` for this key.
 8. **Lower `LAYA_THRESH_HARD` for small local models** — 0.5–0.6 for a 7B,
    per the main README §Three Model Roles; 0.8 is for a 35B.
 9. **Secrets stay out of the image** — keys arrive via runtime env /
@@ -132,8 +136,8 @@ docker compose logs rovik | tail -50
 ```
 
 Expect the LOCAL tag on trivial prompts and **HTTP 503 (frontier disabled)
-on hard prompts** unless you set `ROVIK_ESC_ENABLED=1`. The dashboard at `/`
-shows route mix, savings, and per-decision p_hard.
+on hard prompts** unless you opt in with `ROVIK_ESC_ENABLED=1` in the shell.
+The dashboard at `/` shows route mix, savings, and per-decision p_hard.
 
 ## Windows notes
 
