@@ -36,6 +36,7 @@ Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent
 - [1. Quick Start (5 minutes)](#1-quick-start-5-minutes)
 - [2. Run It in Your Agent](#2-run-it-in-your-agent)
 - [3. Bring Your Own Data (Training on Your Prompts)](#3-bring-your-own-data-training-on-your-prompts)
+- [Docker (experimental — any OS)](#docker-experimental--any-os)
 - [4. Reference Local Model Setups](#4-reference-local-model-setups)
 - [5. Configuration, Privacy & Fail-Safe](#5-configuration-privacy--fail-safe)
 - [6. Results & Design Deep-Dive](#6-results--design-deep-dive)
@@ -272,6 +273,25 @@ Rovik's core finding is that generic classifier leaderboards don't transfer to y
    rovik outcomes extract path/to/transcript.log
    rovik outcomes join
    ```
+
+---
+
+## Docker (experimental — any OS)
+
+The full quick start above assumes Apple Silicon (the reference deployment runs MLX). The repo also ships a **container recipe** — `Dockerfile`, `docker-entrypoint.sh`, `docker-compose.yml` — that runs the same router on any host with Docker, including **Windows and Linux** with no code changes to the routing layer:
+
+- One container runs the **entire managed lifecycle** (Laya CPU sidecar `:8777` + proxy `:8788`) via `rovik start`/`rovik stop`, so the repo's loopback defaults stay correct — no cross-container networking.
+- The **`laya` CPU/PyTorch backend** (PyPI, Apache-2.0) replaces `laya-mlx`; MLX never installs off Apple Silicon. A 400M classifier on CPU is a non-event.
+- The **local LLM stays outside the container** (sibling Ollama container, or the host GPU reached via `host.docker.internal`); the container routes, it doesn't generate.
+- Agent harnesses on the same docker network point at `http://rovik:8788/v1` — the Hermes config in [§2](#2-run-it-in-your-agent) is identical apart from the host.
+
+```bash
+git clone https://github.com/rushter777/rovik.git && cd rovik
+docker compose build && docker compose up -d
+# first boot: no checkpoint in the volume -> trains the synthetic toy one, self-contained
+```
+
+**Status — read before relying on it:** the container recipe is newer than the macOS path and was hardened by a real third-party Windows build (see [docs/docker.md](docs/docker.md) "Verified findings"), but proxy/sidecar health under it is **not yet confirmed end-to-end** — the recipe ships with that stated plainly. Bind rules, secret plumbing (`env_file`, never in a layer), volume-ownership initialization, and the full pitfall list live in [docs/docker.md](docs/docker.md).
 
 ---
 
