@@ -54,14 +54,23 @@ Harness containers *outside* this compose file need to join the network
 5. **`lsof` + `procps` in the image** — python:3.11-slim lacks them and rovik
    degrades silently: `stop` still works (real pids, SIGTERM) but port-conflict
    detection and `--force-port` are dead. `apt-get install` lights them up.
-6. **`ROVIK_FALLBACK_ROUTE=local`** (default, set it explicitly anyway) — Laya
-   or local-model failure must never escalate to the paid tier.
-7. **Lower `LAYA_THRESH_HARD` for small local models** — 0.5–0.6 for a 7B,
+6. **`ROVIK_FALLBACK_ROUTE=local`** (default, set it explicitly anyway) — a
+   *judge* failure routes local instead of escalating.
+7. **`ROVIK_ESC_ENABLED=0` — frontier calls are opt-in (default off)** —
+   hard prompts, judge failures, *and local-model failures* all fail loud
+   and local (HTTP 503) instead of touching the paid tier. No request ever
+   leaves for the frontier endpoint unless you set this to `1`.
+8. **Lower `LAYA_THRESH_HARD` for small local models** — 0.5–0.6 for a 7B,
    per the main README §Three Model Roles; 0.8 is for a 35B.
-8. **Secrets stay out of the image** — keys arrive via runtime env /
+9. **Secrets stay out of the image** — keys arrive via runtime env /
    `env_file` (`rovik.docker.env`, gitignored, `required: false`); nothing is
    baked into a layer, no key is ever committed.
-9. **Copy `pipeline/`** — `rovik train/eval/sweep` imports it at runtime.
+10. **Copy `pipeline/`** — `rovik train/eval/sweep` imports it at runtime.
+11. **Host publishing is loopback-only** — `127.0.0.1:${ROVIK_PORT}`; the
+   proxy has no auth of its own, so LAN exposure means putting an
+   authenticated TLS gateway in front, not just re-publishing on 0.0.0.0.
+   Prompt excerpts are also off by default (`ROVIK_LOG_TASK_TEXT=1` to
+   enable) — logs keep only a truncated hash of the latest user message.
 
 ## First boot
 
@@ -122,9 +131,9 @@ curl -s http://localhost:8788/v1/chat/completions -H 'content-type: application/
 docker compose logs rovik | tail -50
 ```
 
-Expect the LOCAL tag on trivial prompts and no frontier traffic unless a hard
-prompt crosses `LAYA_THRESH_HARD`. The dashboard at `/` shows route mix,
-savings, and per-decision p_hard.
+Expect the LOCAL tag on trivial prompts and **HTTP 503 (frontier disabled)
+on hard prompts** unless you set `ROVIK_ESC_ENABLED=1`. The dashboard at `/`
+shows route mix, savings, and per-decision p_hard.
 
 ## Windows notes
 

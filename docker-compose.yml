@@ -38,6 +38,10 @@ services:
       ROVIK_ESC_KEYNAME: ${ROVIK_ESC_KEYNAME:-OPENROUTER_API_KEY}
       # Laya/local failures never touch the paid tier.
       ROVIK_FALLBACK_ROUTE: local
+      # Frontier (cloud) calls are OPT-IN and OFF by default: hard prompts,
+      # judge failures and local failures all fail loud and local instead of
+      # spending money. Set "1" only if you actually want paid escalation.
+      ROVIK_ESC_ENABLED: "0"
       # Small local model => lower the escalation cutoff (README: 0.5-0.6).
       LAYA_THRESH_HARD: ${LAYA_THRESH_HARD:-0.55}
       LAYA_THRESH_TOOLS: ${LAYA_THRESH_TOOLS:-0.5}
@@ -47,7 +51,11 @@ services:
       ROVIK_LOG_DIR: /app/data
       OMP_NUM_THREADS: ${OMP_NUM_THREADS:-4}
     ports:
-      - "${ROVIK_PORT:-8788}:8788"
+      # Loopback-only by default: nothing on the LAN can reach the proxy.
+      # Container peers on ROVIK_NETWORK still reach it via http://rovik:8788.
+      # To expose on the LAN deliberately, publish on 0.0.0.0 and put an
+      # authenticated TLS gateway in front — the proxy has no auth of its own.
+      - "127.0.0.1:${ROVIK_PORT:-8788}:8788"
     volumes:
       - rovik-data:/app/data
       - rovik-checkpoints:/app/checkpoints

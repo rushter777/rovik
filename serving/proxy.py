@@ -100,6 +100,23 @@ LOG_FILE = os.path.join(LOG_DIR, "proxy_log.jsonl")
 TAG_LOCAL = os.environ.get("ROVIK_TAG_LOCAL", "[🟢 LOCAL · 35B-A3B]")
 TAG_ESC = os.environ.get("ROVIK_TAG_ESC", "[⚡ ESCALATED · GLM 5.3]")
 
+# Frontier (cloud) calls are OPT-IN. With ROVIK_ESC_ENABLED unset/0 (default),
+# no request ever leaves for the frontier endpoint: hard prompts, judge
+# failures, and local-model failures all fail loud and local instead of
+# touching the paid tier. Set ROVIK_ESC_ENABLED=1 to allow escalation.
+ESC_ENABLED = os.environ.get("ROVIK_ESC_ENABLED", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+# Prompt excerpts in proxy_log.jsonl are OFF by default; decisions stay
+# attributable via the truncated sha256 without storing user text.
+LOG_TASK_TEXT = os.environ.get("ROVIK_LOG_TASK_TEXT", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+# Reject request bodies above this many MB before any routing work.
+MAX_BODY_BYTES = int(
+    float(os.environ.get("ROVIK_MAX_BODY_MB", "16")) * 1024 * 1024
+)
+
 ESC_FAILURE_POLICY = "fail-loud"
 
 
@@ -389,6 +406,7 @@ def health():
         "local": LOCAL_URL,
         "judge": JUDGE_URL,
         "fallback_route": FALLBACK_ROUTE,
+        "esc_enabled": ESC_ENABLED,
         "esc_failure_policy": ESC_FAILURE_POLICY,
         "esc_key": key_summary,
         "warnings": warnings_list,
@@ -403,6 +421,21 @@ def models():
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
+    # Cheap body cap before any routing work (headers may be absent on stubs).
+    headers = getattr(request, "headers", None)
+    clen = None
+    if headers is not None:
+        try:
+            clen = int(headers.get("content-length", "") or 0)
+        except (TypeError, ValueError):
+            clen = None
+    if clen and clen > MAX_BODY_BYTES:
+        return JSONResponse(
+            {"error": {
+                "message": f"rovik proxy: request body {clen} bytes exceeds the "
+                           f"{MAX_BODY_BYTES}-byte limit (ROVIK_MAX_BODY_MB)",
+                "type": "proxy_error"}},
+            status_code=413)
     payload = await request.json()
     messages = payload.get("messages") or []
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
@@ -417,7 +450,8 @@ async def chat(request: Request):
         # 0. Route decision
         has_harness = _needs_harness(payload)
         task = task_text_raw
-        rec["task"] = task[:200]
+        if LOG_TASK_TEXT:
+            rec["task"] = task[:200]
         try:
             p_hard, flag, source = _judge(task)
         except Exception:
@@ -428,6 +462,20 @@ async def chat(request: Request):
         rec["routed_to"] = "local" if decision in ("local", "local-harness") else "frontier"
         if rule:
             rec["rule"] = rule
+
+        # Frontier is opt-in: hard prompts / judge-escalation never reach a
+        # cloud endpoint unless ROVIK_ESC_ENABLED=1.
+        if decision in ("escalate", "passthrough-harness") and not ESC_ENABLED:
+            rec["rule"] = "frontier-disabled"
+            rec["routed_to"] = "blocked"
+            _log(rec)
+            return JSONResponse(
+                {"error": {
+                    "message": "rovik proxy: frontier escalation is disabled "
+                               "(ROVIK_ESC_ENABLED=0); this request was not sent "
+                               "to any cloud endpoint",
+                    "type": "proxy_error"}},
+                status_code=503)
 
         # 1. Route (local + local-harness both go to the 35B, tools forwarded)
         upstream = None
@@ -458,6 +506,19 @@ async def chat(request: Request):
                 rec["answered_by"] = LOCAL_MODEL
             except Exception as e:
                 rec["local_error"] = str(e)[:120]
+                if not ESC_ENABLED:
+                    # Local failed AND frontier is disabled: fail loud and local.
+                    rec["rule"] = "local-failed-frontier-disabled"
+                    rec["routed_to"] = "blocked"
+                    _log(rec)
+                    return JSONResponse(
+                        {"error": {
+                            "message": f"rovik proxy: local model failed "
+                                       f"({str(e)[:120]}) and frontier escalation "
+                                       f"is disabled (ROVIK_ESC_ENABLED=0); nothing "
+                                       f"was sent to any cloud endpoint",
+                            "type": "proxy_error"}},
+                        status_code=503)
                 rec["rule"] = "local-failed-escalate"
                 upstream = None
                 decision = "passthrough-harness" if has_harness else "escalate"

@@ -313,7 +313,8 @@ class TestRouting(unittest.TestCase):
             }
 
         req = _FakeRequest({"messages": [{"role": "user", "content": "Say hello"}], "stream": False})
-        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.1, False, "laya")), \
+        with unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                unittest.mock.patch.object(proxy, "_judge", return_value=(0.1, False, "laya")), \
                 unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
                 unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append), \
                 unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}):
@@ -329,6 +330,52 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(rec["routed_to"], "frontier")
         self.assertEqual(rec["rule"], "local-failed-escalate")
         self.assertEqual(rec["upstream"], ["esc", proxy.ESC_URL])
+
+    def test_chat_hard_prompt_blocked_when_esc_disabled(self):
+        posted_urls = []
+        logged_recs = []
+
+        def fake_post(url, payload, headers, timeout_s=300):
+            posted_urls.append(url)
+            return {"choices": [{"message": {"content": "should not happen"}}]}
+
+        # ESC_ENABLED defaults to False (ROVIK_ESC_ENABLED unset → opt-out).
+        self.assertFalse(proxy.ESC_ENABLED)
+        req = _FakeRequest({"messages": [{"role": "user", "content": "Design distributed consensus"}], "stream": False})
+        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
+                unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+            resp = asyncio.run(proxy.chat(req))
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(posted_urls, [])  # nothing sent anywhere
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertIn("ROVIK_ESC_ENABLED=0", body["error"]["message"])
+        self.assertEqual(logged_recs[0]["rule"], "frontier-disabled")
+        self.assertEqual(logged_recs[0]["routed_to"], "blocked")
+
+    def test_chat_local_error_blocked_when_esc_disabled(self):
+        posted_urls = []
+        logged_recs = []
+
+        def fake_post(url, payload, headers, timeout_s=300):
+            posted_urls.append(url)
+            raise ConnectionError("local server down")
+
+        self.assertFalse(proxy.ESC_ENABLED)
+        req = _FakeRequest({"messages": [{"role": "user", "content": "Say hello"}], "stream": False})
+        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.1, False, "laya")), \
+                unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+            resp = asyncio.run(proxy.chat(req))
+
+        self.assertEqual(resp.status_code, 503)
+        self.assertEqual(posted_urls, [proxy.LOCAL_URL])  # local tried, frontier never
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertIn("ROVIK_ESC_ENABLED=0", body["error"]["message"])
+        self.assertIn("local server down", body["error"]["message"])
+        self.assertEqual(logged_recs[0]["rule"], "local-failed-frontier-disabled")
+        self.assertEqual(logged_recs[0]["routed_to"], "blocked")
 
     def test_chat_frontier_401_fails_loudly_with_upstream_body_and_key_hint(self):
         with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
@@ -347,7 +394,8 @@ class TestRouting(unittest.TestCase):
 
         try:
             req = _FakeRequest({"messages": [{"role": "user", "content": "Design distributed consensus"}], "stream": False})
-            with unittest.mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-stale-env-secret"}, clear=True), \
+            with unittest.mock.patch.dict(os.environ, {"OPENROUTER_API_KEY": "sk-sta...cret"}, clear=True), \
+                    unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
                     unittest.mock.patch.object(proxy, "ENV_FILE", env_path), \
                     unittest.mock.patch.object(proxy, "ESC_KEYNAME", "OPENROUTER_API_KEY"), \
                     unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
@@ -377,7 +425,8 @@ class TestRouting(unittest.TestCase):
             raise TimeoutError("frontier timed out")
 
         req = _FakeRequest({"messages": [{"role": "user", "content": "Hard multi-step refactor"}], "stream": False})
-        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
+        with unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
                 unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
                 unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append), \
                 unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}):
@@ -403,6 +452,7 @@ class TestRouting(unittest.TestCase):
 
         req = _FakeRequest({"messages": [{"role": "user", "content": "Hard streaming task"}], "stream": True})
         with unittest.mock.patch.dict(os.environ, {}, clear=True), \
+                unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
                 unittest.mock.patch.object(proxy, "ENV_FILE", "/nonexistent/.env"), \
                 unittest.mock.patch.object(proxy, "_judge", return_value=(0.95, True, "laya")), \
                 unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=fake_urlopen), \
@@ -439,6 +489,7 @@ class TestEndpoints(unittest.TestCase):
         self.assertTrue(health["ok"])
         self.assertEqual(health["proxy"], "rovik")
         self.assertIn("fallback_route", health)
+        self.assertIn("esc_enabled", health)
         self.assertEqual(health["esc_failure_policy"], "fail-loud")
         self.assertIn("esc_key", health)
         self.assertNotIn("value", health["esc_key"])
