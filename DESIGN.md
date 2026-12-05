@@ -203,8 +203,7 @@ The joiner ([serving/outcome_joiner.py](serving/outcome_joiner.py)) is byte-offs
 ### Known harness gaps & code backlog
 
 - **Missing `/v1/messages` and `/v1/responses` routes:** [serving/proxy.py](serving/proxy.py) currently exposes `POST /v1/chat/completions`, `GET /v1/models`, `GET /health`, `GET /stats`, and `GET /` only. Claude Code (`POST /v1/messages`) and current Codex CLI (`POST /v1/responses`, since `wire_api = "chat"` was removed) require an external protocol adapter until those routes are added.
-- **Non-streaming tool-call null content tagging:** In [serving/proxy.py](serving/proxy.py), streaming SSE only prepends `tag` when `delta.content` is non-empty, whereas the non-streaming paths (`local` and `esc`) still inject `f"{tag}\n"` even when `message.content` is `null` or `""` on a pure tool-call response.
-- **Dual `system` message prepend on decision ID injection:** `_thread_decision_id()` inserts a second `{"role": "system", ...}` message at index `0`, which strict upstream chat templates that allow only one leading `system` message can reject (`400`); merging into an existing leading system message (or gating injection behind a config flag) is tracked for a future code pass.
+- **Resolved in Stage 7 (tool-call loop integrity):** `_thread_decision_id()` now skips harness/tool-carrying traffic (leaving `messages` untouched while still emitting `X-Rovik-Decision-Id` response headers and proxy logs), non-streaming `_apply_route_tag()` leaves `null`/empty/whitespace content and `tool_calls` replies untouched without overwriting upstream `model`, and streaming SSE relays `tool_calls` deltas verbatim without rewriting whitespace prelude chunks.
 
 ---
 

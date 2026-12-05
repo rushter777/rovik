@@ -46,6 +46,7 @@ def _install_fastapi_stub():
         def __init__(self, content=None, status_code=200, **kwargs):
             self.content = content
             self.status_code = status_code
+            self.headers = {k.lower(): v for k, v in (kwargs.get("headers") or {}).items()}
             if isinstance(content, str):
                 self.body = content.encode("utf-8")
             elif isinstance(content, (bytes, bytearray)):
@@ -559,6 +560,285 @@ class TestRouting(unittest.TestCase):
         self.assertIn("data: [DONE]", stream_out)
         self.assertEqual(len(logged_recs), 1)
         self.assertIn("User not found.", logged_recs[0]["error"])
+
+
+class _FakeSSEStream:
+    """Minimal context-manager mock for urllib.request.urlopen returning raw SSE byte lines."""
+
+    def __init__(self, lines):
+        self._lines = list(lines)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        return False
+
+    def __iter__(self):
+        return iter(self._lines)
+
+
+def _agent_turn_payload(*, stream: bool) -> dict:
+    """Realistic multi-turn Hermes/OpenAI agent request (system + user + tool_call + tool result)."""
+    return {
+        "model": "rovik-proxy",
+        "temperature": 0.2,
+        "stream": stream,
+        "tool_choice": "auto",
+        "tools": [
+            {
+                "type": "function",
+                "function": {
+                    "name": "read_file",
+                    "description": "Read a workspace file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                },
+            }
+        ],
+        "messages": [
+            {"role": "system", "content": "You are a concise coding agent."},
+            {"role": "user", "content": "Inspect serving/proxy.py and check routes."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "read_file", "arguments": '{"path":"serving/proxy.py"}'},
+                    }
+                ],
+            },
+            {
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "name": "read_file",
+                "content": "def health(): return {'ok': True}",
+            },
+        ],
+    }
+
+
+class TestAgentLoopToolCallIntegrity(unittest.TestCase):
+    def test_thread_decision_id_skips_harness_but_keeps_plain_chat(self):
+        plain = {"messages": [{"role": "user", "content": "What is 2+2?"}]}
+        proxy._thread_decision_id(plain, "abc123def456")
+        self.assertEqual(len(plain["messages"]), 2)
+        self.assertEqual(plain["messages"][0]["role"], "system")
+        self.assertIn("ROUTING DECISION ID: abc123def456", plain["messages"][0]["content"])
+
+        harness_variants = [
+            {"tools": [{"type": "function", "function": {"name": "ls"}}], "messages": [{"role": "user", "content": "ls"}]},
+            {"functions": [{"name": "ls"}], "messages": [{"role": "user", "content": "ls"}]},
+            {"tool_choice": "auto", "messages": [{"role": "user", "content": "ls"}]},
+            {"messages": [{"role": "user", "content": "x"}, {"role": "tool", "content": "ok"}]},
+            {"messages": [{"role": "assistant", "content": None, "tool_calls": [{"id": "c1"}]}]},
+            {"messages": [{"role": "user", "content": [{"type": "tool_result", "content": "ok"}]}]},
+        ]
+        for variant in harness_variants:
+            original_msgs = json.loads(json.dumps(variant["messages"]))
+            proxy._thread_decision_id(variant, "abc123def456")
+            self.assertEqual(variant["messages"], original_msgs)
+
+    def test_non_stream_agent_turn_request_byte_faithful_and_null_tool_reply_unmodified(self):
+        cases = (
+            ("local-harness", (0.2, False, "laya"), proxy.LOCAL_URL, proxy.LOCAL_MODEL),
+            ("passthrough-harness", (0.9, True, "laya"), proxy.ESC_URL, "z-ai/glm-5.3"),
+        )
+        for expected_decision, judge_tuple, expected_url, expected_model in cases:
+            with self.subTest(decision=expected_decision):
+                captured_requests = []
+                logged_recs = []
+                upstream_reply = {
+                    "id": "chatcmpl-tc1",
+                    "object": "chat.completion",
+                    "model": "gemma4:12b",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": None,
+                                "tool_calls": [
+                                    {
+                                        "id": "call_2",
+                                        "type": "function",
+                                        "function": {"name": "run_shell", "arguments": '{"cmd":"pytest"}'},
+                                    }
+                                ],
+                            },
+                            "finish_reason": "tool_calls",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+                }
+
+                def fake_post(url, payload, headers, timeout_s=300):
+                    captured_requests.append((url, json.loads(json.dumps(payload))))
+                    return json.loads(json.dumps(upstream_reply))
+
+                client_payload = _agent_turn_payload(stream=False)
+                expected_outbound = json.loads(json.dumps(client_payload))
+                expected_outbound["model"] = expected_model
+
+                req = _FakeRequest(json.loads(json.dumps(client_payload)))
+                with unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                        unittest.mock.patch.object(proxy, "_judge", return_value=judge_tuple), \
+                        unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                        unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}), \
+                        unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+                    resp = asyncio.run(proxy.chat(req))
+
+                self.assertEqual(resp.status_code, 200)
+                self.assertEqual(len(captured_requests), 1)
+                self.assertEqual(captured_requests[0][0], expected_url)
+                self.assertEqual(captured_requests[0][1], expected_outbound)
+                self.assertEqual(json.loads(resp.body.decode("utf-8")), upstream_reply)
+                self.assertEqual(logged_recs[0]["decision"], expected_decision)
+                self.assertEqual(resp.headers.get("x-rovik-decision-id"), logged_recs[0]["decision_id"])
+
+    def test_streaming_ollama_tool_call_deltas_pass_through_byte_exact(self):
+        raw_sse_lines = [
+            b'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gemma4:12b","choices":[{"index":0,"delta":{"role":"assistant","content":""},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gemma4:12b","choices":[{"index":0,"delta":{"content":"   "},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gemma4:12b","choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_abc","type":"function","function":{"name":"read_file","arguments":""}}]},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gemma4:12b","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\\"path\\":\\"serving/proxy.py\\"}"}}]},"finish_reason":null}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-s1","object":"chat.completion.chunk","model":"gemma4:12b","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":40,"completion_tokens":15}}\n',
+            b"\n",
+            b"data: [DONE]\n",
+            b"\n",
+        ]
+        expected_sse = "".join(line.decode("utf-8") for line in raw_sse_lines)
+
+        cases = (
+            ("local-harness", (0.2, False, "laya"), proxy.LOCAL_URL, proxy.LOCAL_MODEL),
+            ("passthrough-harness", (0.9, True, "laya"), proxy.ESC_URL, "z-ai/glm-5.3"),
+        )
+        for expected_decision, judge_tuple, expected_url, expected_model in cases:
+            with self.subTest(decision=expected_decision):
+                captured_requests = []
+                logged_recs = []
+
+                def fake_urlopen(req, timeout=600):
+                    captured_requests.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+                    return _FakeSSEStream(raw_sse_lines)
+
+                client_payload = _agent_turn_payload(stream=True)
+                expected_outbound = json.loads(json.dumps(client_payload))
+                expected_outbound["model"] = expected_model
+
+                req = _FakeRequest(json.loads(json.dumps(client_payload)))
+                with unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                        unittest.mock.patch.object(proxy, "_judge", return_value=judge_tuple), \
+                        unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                        unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}), \
+                        unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+                    resp = asyncio.run(proxy.chat(req))
+                    stream_out = asyncio.run(_consume_streaming(resp))
+
+                self.assertEqual(len(captured_requests), 1)
+                self.assertEqual(captured_requests[0][0], expected_url)
+                self.assertEqual(captured_requests[0][1], expected_outbound)
+                self.assertEqual(stream_out, expected_sse)
+                self.assertEqual(logged_recs[0]["decision"], expected_decision)
+                self.assertEqual(logged_recs[0]["usage"], {"prompt_tokens": 40, "completion_tokens": 15})
+                self.assertEqual(resp.headers.get("x-rovik-decision-id"), logged_recs[0]["decision_id"])
+
+    def test_streaming_mixed_tool_call_and_text_chunk_passes_untouched_and_text_only_tags_cleanly(self):
+        # Case A: stream carrying tool_calls alongside delta.content passes through untouched without tags
+        mixed_lines = [
+            b'data: {"id":"chatcmpl-mix","choices":[{"index":0,"delta":{"content":"running tool","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"ls","arguments":"{}"}}]}}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-mix","choices":[{"index":0,"delta":{"content":" done"}}]}\n',
+            b"\n",
+            b"data: [DONE]\n",
+            b"\n",
+        ]
+        expected_mixed = "".join(line.decode("utf-8") for line in mixed_lines)
+        req_mixed = _FakeRequest(_agent_turn_payload(stream=True))
+        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.2, False, "laya")), \
+                unittest.mock.patch.object(proxy.urllib.request, "urlopen", return_value=_FakeSSEStream(mixed_lines)), \
+                unittest.mock.patch.object(proxy, "_log"):
+            resp_mixed = asyncio.run(proxy.chat(req_mixed))
+            out_mixed = asyncio.run(_consume_streaming(resp_mixed))
+        self.assertEqual(out_mixed, expected_mixed)
+        self.assertNotIn(proxy.TAG_LOCAL, out_mixed)
+
+        # Case B: agent turn ending in genuine text tags first non-whitespace delta without triple-newline corruption
+        text_lines = [
+            b'data: {"id":"chatcmpl-txt","choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-txt","choices":[{"index":0,"delta":{"content":"\\n"}}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-txt","choices":[{"index":0,"delta":{"content":"Fixed the race condition "}}]}\n',
+            b"\n",
+            b'data: {"id":"chatcmpl-txt","choices":[{"index":0,"delta":{"content":"in worker.py."}}]}\n',
+            b"\n",
+            b"data: [DONE]\n",
+            b"\n",
+        ]
+        captured = []
+
+        def fake_urlopen(req, timeout=600):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return _FakeSSEStream(text_lines)
+
+        client_payload = _agent_turn_payload(stream=True)
+        expected_outbound = json.loads(json.dumps(client_payload))
+        expected_outbound["model"] = proxy.LOCAL_MODEL
+
+        req_txt = _FakeRequest(json.loads(json.dumps(client_payload)))
+        with unittest.mock.patch.object(proxy, "_judge", return_value=(0.2, False, "laya")), \
+                unittest.mock.patch.object(proxy.urllib.request, "urlopen", side_effect=fake_urlopen), \
+                unittest.mock.patch.object(proxy, "_log"):
+            resp_txt = asyncio.run(proxy.chat(req_txt))
+            out_txt = asyncio.run(_consume_streaming(resp_txt))
+
+        self.assertEqual(captured[0], expected_outbound)
+        self.assertNotIn("\n\n\n", out_txt)
+        events = [blk for blk in out_txt.strip().split("\n\n") if blk]
+        parsed_chunks = [json.loads(ev[6:]) for ev in events if ev != "data: [DONE]"]
+        self.assertEqual(parsed_chunks[0]["choices"][0]["delta"]["content"], "")
+        self.assertEqual(parsed_chunks[1]["choices"][0]["delta"]["content"], "\n")
+        self.assertEqual(
+            parsed_chunks[2]["choices"][0]["delta"]["content"],
+            f"{proxy.TAG_LOCAL}\nFixed the race condition ",
+        )
+        self.assertEqual(parsed_chunks[3]["choices"][0]["delta"]["content"], "in worker.py.")
+
+    def test_non_stream_empty_or_whitespace_content_never_fabricates_tag_while_real_text_tags(self):
+        for route_kind, judge_tuple, expected_tag in (
+            ("local", (0.1, False, "laya"), proxy.TAG_LOCAL),
+            ("esc", (0.95, True, "laya"), proxy.TAG_ESC),
+        ):
+            for raw_content, expected_content in (
+                (None, None),
+                ("", ""),
+                ("  \n ", "  \n "),
+                ("Done.", f"{expected_tag}\nDone."),
+            ):
+                with self.subTest(route=route_kind, content=raw_content):
+                    upstream = {
+                        "id": "chatcmpl-c",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": raw_content}}],
+                    }
+                    req = _FakeRequest({"messages": [{"role": "user", "content": "hi"}], "stream": False})
+                    with unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                            unittest.mock.patch.object(proxy, "_judge", return_value=judge_tuple), \
+                            unittest.mock.patch.object(proxy, "_post", return_value=upstream), \
+                            unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}), \
+                            unittest.mock.patch.object(proxy, "_log"):
+                        resp = asyncio.run(proxy.chat(req))
+                    body = json.loads(resp.body.decode("utf-8"))
+                    self.assertEqual(body["choices"][0]["message"]["content"], expected_content)
 
 
 class TestLogPaths(unittest.TestCase):

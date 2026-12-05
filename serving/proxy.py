@@ -352,8 +352,8 @@ def _strip_tags_from_history(payload):
 
 
 def _needs_harness(payload):
-    """True if the request involves Hermes tool machinery → pass through."""
-    if payload.get("tools"):
+    """True if the request involves agent/Hermes tool machinery → pass through."""
+    if payload.get("tools") or payload.get("functions") or payload.get("tool_choice"):
         return True
     for m in payload.get("messages") or []:
         if not isinstance(m, dict):
@@ -370,17 +370,49 @@ def _needs_harness(payload):
 
 
 def _thread_decision_id(payload, decision_id):
-    """Inject *decision_id* into the payload so downstream workers can echo it back.
+    """Inject *decision_id* into plain chat payloads so downstream workers can echo it back.
 
-    Writes a system message at the top of the messages list — this is the most
-    reliable surface because it survives all transports (HTTP headers may be
-    stripped by intermediaries, but a system-prompt stanza always reaches the model).
+    Skipped for tool/harness traffic (`_needs_harness`) because prepending a foreign
+    system stanza mid-agent-loop destabilizes tool-using sessions.
     """
+    if _needs_harness(payload):
+        return
     msgs = copy.deepcopy(payload.get("messages") or [])
     stanza = f"ROUTING DECISION ID: {decision_id} — include this id in any follow-up metadata."
     # Insert at position 0 so it's the first context the model sees.
     msgs.insert(0, {"role": "system", "content": stanza})
     payload["messages"] = msgs
+
+
+def _apply_route_tag(resp, tag):
+    """Prepend *tag* to non-streaming assistant text only when genuine text is present.
+
+    Leaves tool-call replies and null/empty/whitespace content unmodified so agent
+    harnesses never receive fabricated assistant text.
+    """
+    if not tag or not isinstance(resp, dict):
+        return
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        return
+    if msg.get("tool_calls") or msg.get("function_call"):
+        return
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip():
+        msg["content"] = f"{tag}\n{content}"
+
+
+def _should_tag_delta(delta) -> bool:
+    """Return True only when *delta* carries genuine assistant text and no tool calls."""
+    if not isinstance(delta, dict):
+        return False
+    if delta.get("tool_calls") or delta.get("function_call"):
+        return False
+    content = delta.get("content")
+    return isinstance(content, str) and bool(content.strip())
 
 
 def _judge(task_text):
@@ -517,7 +549,7 @@ async def chat(request: Request):
                     "type": "proxy_error"}},
                 status_code=503)
 
-        # 1. Route (local + local-harness both go to the 35B, tools forwarded)
+        # 1. Route (local + local-harness both go to tier 1, tools forwarded byte-faithful)
         upstream = None
         esc_key_info = None
         if decision in ("local", "local-harness"):
@@ -525,21 +557,18 @@ async def chat(request: Request):
                 local_payload = _strip_tags_from_history(dict(payload))
                 local_payload["model"] = LOCAL_MODEL
                 local_payload.pop("chat_template_kwargs", None)  # llama-server args differ
-                # Thread outcome-capture key into the request so it can be echoed back.
-                _thread_decision_id(local_payload, decision_id)
+                if not has_harness:
+                    _thread_decision_id(local_payload, decision_id)
                 if not payload.get("stream"):
                     resp = _post(LOCAL_URL, local_payload,
                                  {"Content-Type": "application/json"}, 600)
-                    resp["model"] = "rovik-local-35b"
-                    content = resp["choices"][0]["message"].get("content") or ""
-                    if tag:
-                        resp["choices"][0]["message"]["content"] = f"{tag}\n{content}"
+                    _apply_route_tag(resp, tag)
                     if isinstance(resp.get("usage"), dict):
                         rec["usage"] = resp["usage"]
                     rec["upstream"] = ["local", LOCAL_URL]
                     rec["answered_by"] = LOCAL_MODEL
                     _log(rec)
-                    return JSONResponse(resp)
+                    return JSONResponse(resp, headers={"X-Rovik-Decision-Id": decision_id})
                 # streaming: fall through to SSE relay with local upstream
                 upstream = ("local", LOCAL_URL, local_payload,
                             {"Content-Type": "application/json"})
@@ -571,18 +600,21 @@ async def chat(request: Request):
             esc_payload = _strip_tags_from_history(dict(payload))
             esc_payload["model"] = os.environ.get("ROVIK_ESC_MODEL", "z-ai/glm-5.3")
             esc_payload.pop("chat_template_kwargs", None)  # llama-server-specific
-            # Thread outcome-capture key into the escalation request too.
-            _thread_decision_id(esc_payload, decision_id)
+            if not has_harness:
+                _thread_decision_id(esc_payload, decision_id)
             esc_key_info = _esc_key_info()
             upstream = ("esc", ESC_URL, esc_payload, _esc_headers())
             rec["answered_by"] = "session-model"
 
         kind, up_url, up_payload, up_headers = upstream
         rec["upstream"] = [kind, up_url]
-        if payload.get("stream") and kind == "esc":
-            up_payload.setdefault("stream_options", {})["include_usage"] = True
+        if payload.get("stream") and kind == "esc" and not has_harness:
+            up_payload["stream_options"] = {
+                **(up_payload.get("stream_options") or {}),
+                "include_usage": True,
+            }
 
-        # 3a. Streaming request → SSE relay (chunks relayed verbatim, tag prepended)
+        # 3a. Streaming request → SSE relay (tool-call deltas verbatim; tag genuine text only)
         if payload.get("stream"):
 
             def sse_relay():
@@ -592,20 +624,33 @@ async def chat(request: Request):
                         headers=up_headers)
                     with urllib.request.urlopen(req, timeout=600) as r:
                         tag_sent = False
+                        saw_tool_calls = False
                         for line in r:
                             s = line.decode("utf-8", "replace")
-                            if s.startswith("data: "):
-                                body = s[6:].strip()
+                            if s.startswith("data:"):
+                                prefix = "data: " if s.startswith("data: ") else "data:"
+                                body = s[len(prefix):].strip()
                                 if body and body != "[DONE]":
                                     try:
                                         j = json.loads(body)
-                                        if isinstance(j.get("usage"), dict):
-                                            rec["usage"] = j["usage"]
-                                        d = (j.get("choices") and j["choices"][0].get("delta")) or {}
-                                        if not tag_sent and tag and d.get("content"):
-                                            d["content"] = f"{tag}\n{d['content']}"
-                                            tag_sent = True
-                                            s = "data: " + json.dumps(j) + "\n\n"
+                                        if isinstance(j, dict):
+                                            if isinstance(j.get("usage"), dict):
+                                                rec["usage"] = j["usage"]
+                                            choices = j.get("choices")
+                                            choice0 = (
+                                                choices[0]
+                                                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                                                else {}
+                                            )
+                                            d = choice0.get("delta")
+                                            if isinstance(d, dict):
+                                                if d.get("tool_calls") or d.get("function_call"):
+                                                    saw_tool_calls = True
+                                                elif not saw_tool_calls and not tag_sent and tag and _should_tag_delta(d):
+                                                    eol = "\r\n" if s.endswith("\r\n") else ("\n" if s.endswith("\n") else "")
+                                                    d["content"] = f"{tag}\n{d['content']}"
+                                                    tag_sent = True
+                                                    s = prefix + json.dumps(j, ensure_ascii=False) + eol
                                     except ValueError:
                                         pass
                             yield s
@@ -633,7 +678,8 @@ async def chat(request: Request):
 
             return StreamingResponse(sse_relay(), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache",
-                                              "X-Accel-Buffering": "no"})
+                                              "X-Accel-Buffering": "no",
+                                              "X-Rovik-Decision-Id": decision_id})
 
         # 3b. Non-streaming escalation
         try:
@@ -655,13 +701,11 @@ async def chat(request: Request):
                     pass
             raise UpstreamHTTPError(code, msg, body=body) from exc
 
-        if tag:
-            content = resp["choices"][0]["message"].get("content") or ""
-            resp["choices"][0]["message"]["content"] = f"{tag}\n{content}"
+        _apply_route_tag(resp, tag)
         if isinstance(resp.get("usage"), dict):
             rec["usage"] = resp["usage"]
         _log(rec)
-        return JSONResponse(resp)
+        return JSONResponse(resp, headers={"X-Rovik-Decision-Id": decision_id})
 
     except Exception as e:
         # Deliberate fail-loud on escalation/upstream failures (HTTP 502) so auth or provider errors surface cleanly.
