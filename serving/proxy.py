@@ -27,6 +27,7 @@ Env:
     ROVIK_LOCAL_URL             (default http://127.0.0.1:8081/v1/chat/completions)
     ROVIK_LOCAL_MODEL           (default local-35b)
     ROVIK_JUDGE_URL             (default http://127.0.0.1:8777/predict; falls back to LAYA_SIDECAR_URL)
+    LAYA_JUDGE_TIMEOUT_S        (default 10 — judge HTTP timeout in seconds)
     ROVIK_ESC_URL               (default https://openrouter.ai/api/v1/chat/completions)
     ROVIK_ESC_MODEL             (default z-ai/glm-5.3 — swap frontier providers without code changes)
     ROVIK_ESC_KEYNAME           (default OPENROUTER_API_KEY — env var holding the key)
@@ -450,6 +451,53 @@ def _decide_route(
     return ("local-harness" if has_harness else "local", TAG_LOCAL, None)
 
 
+def _attach_fallback_metadata(
+    resp,
+    *,
+    decision_id: str,
+    decision: str,
+    rule: str | None,
+    fallback_reason: str | None,
+) -> dict | None:
+    """Attach non-intrusive fallback metadata to non-streaming replies when fail-safe fired.
+
+    Leaves normal (non-fallback) replies completely untouched so tool-call responses
+    remain byte-faithful. When fail-safe fires (e.g. judge timeout -> local), records
+    the reason plus whether the fallback model returned empty content (e.g. at max_tokens).
+    """
+    if not rule or not isinstance(resp, dict):
+        return None
+    choices = resp.get("choices")
+    choice0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+    content = msg.get("content")
+    has_tools = bool(msg.get("tool_calls") or msg.get("function_call"))
+    empty_reply = (not has_tools) and (not isinstance(content, str) or not content.strip())
+    meta = {
+        "decision_id": decision_id,
+        "decision": decision,
+        "fallback": True,
+        "rule": rule,
+        "fallback_reason": fallback_reason or rule,
+        "empty_reply": empty_reply,
+        "finish_reason": choice0.get("finish_reason"),
+    }
+    resp["rovik"] = meta
+    return meta
+
+
+def _reply_headers(
+    decision_id: str,
+    rule: str | None = None,
+    fallback_reason: str | None = None,
+) -> dict[str, str]:
+    headers = {"X-Rovik-Decision-Id": decision_id}
+    if rule:
+        headers["X-Rovik-Route-Rule"] = rule
+        headers["X-Rovik-Fallback-Reason"] = fallback_reason or rule
+    return headers
+
+
 def _log(rec):
     try:
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -467,6 +515,7 @@ def health():
         "proxy": "rovik",
         "local": LOCAL_URL,
         "judge": JUDGE_URL,
+        "judge_timeout_s": laya_hook.get_judge_timeout_s(),
         "fallback_route": FALLBACK_ROUTE,
         "esc_enabled": ESC_ENABLED,
         "esc_failure_policy": ESC_FAILURE_POLICY,
@@ -523,6 +572,7 @@ async def chat(request: Request):
         task = task_text_raw
         if LOG_TASK_TEXT:
             rec["task"] = task[:200]
+        laya_hook.clear_last_error()
         try:
             p_hard, flag, source = _judge(task)
         except Exception:
@@ -531,8 +581,13 @@ async def chat(request: Request):
         decision, tag, rule = _decide_route(has_harness, p_hard, flag, source)
         rec["decision"] = decision
         rec["routed_to"] = "local" if decision in ("local", "local-harness") else "frontier"
+        fallback_reason = None
         if rule:
             rec["rule"] = rule
+            if rule in ("judge-failed-local", "judge-failed-escalate"):
+                hook_err = laya_hook.last_error()
+                fallback_reason = hook_err if hook_err else rule
+                rec["fallback_reason"] = fallback_reason
 
         # Frontier is opt-in: hard prompts / judge-escalation never reach a
         # cloud endpoint unless ROVIK_ESC_ENABLED=1.
@@ -563,12 +618,24 @@ async def chat(request: Request):
                     resp = _post(LOCAL_URL, local_payload,
                                  {"Content-Type": "application/json"}, 600)
                     _apply_route_tag(resp, tag)
+                    meta = _attach_fallback_metadata(
+                        resp,
+                        decision_id=decision_id,
+                        decision=decision,
+                        rule=rule,
+                        fallback_reason=fallback_reason,
+                    )
+                    if meta and meta["empty_reply"]:
+                        rec["empty_reply"] = True
                     if isinstance(resp.get("usage"), dict):
                         rec["usage"] = resp["usage"]
                     rec["upstream"] = ["local", LOCAL_URL]
                     rec["answered_by"] = LOCAL_MODEL
                     _log(rec)
-                    return JSONResponse(resp, headers={"X-Rovik-Decision-Id": decision_id})
+                    return JSONResponse(
+                        resp,
+                        headers=_reply_headers(decision_id, rule, fallback_reason),
+                    )
                 # streaming: fall through to SSE relay with local upstream
                 upstream = ("local", LOCAL_URL, local_payload,
                             {"Content-Type": "application/json"})
@@ -588,7 +655,10 @@ async def chat(request: Request):
                                        f"was sent to the frontier route",
                             "type": "proxy_error"}},
                         status_code=503)
-                rec["rule"] = "local-failed-escalate"
+                rule = "local-failed-escalate"
+                fallback_reason = "local-failed-escalate"
+                rec["rule"] = rule
+                rec["fallback_reason"] = fallback_reason
                 upstream = None
                 decision = "passthrough-harness" if has_harness else "escalate"
                 rec["decision"] = decision
@@ -679,7 +749,7 @@ async def chat(request: Request):
             return StreamingResponse(sse_relay(), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache",
                                               "X-Accel-Buffering": "no",
-                                              "X-Rovik-Decision-Id": decision_id})
+                                              **_reply_headers(decision_id, rule, fallback_reason)})
 
         # 3b. Non-streaming escalation
         try:
@@ -702,10 +772,19 @@ async def chat(request: Request):
             raise UpstreamHTTPError(code, msg, body=body) from exc
 
         _apply_route_tag(resp, tag)
+        meta = _attach_fallback_metadata(
+            resp,
+            decision_id=decision_id,
+            decision=decision,
+            rule=rule,
+            fallback_reason=fallback_reason,
+        )
+        if meta and meta["empty_reply"]:
+            rec["empty_reply"] = True
         if isinstance(resp.get("usage"), dict):
             rec["usage"] = resp["usage"]
         _log(rec)
-        return JSONResponse(resp, headers={"X-Rovik-Decision-Id": decision_id})
+        return JSONResponse(resp, headers=_reply_headers(decision_id, rule, fallback_reason))
 
     except Exception as e:
         # Deliberate fail-loud on escalation/upstream failures (HTTP 502) so auth or provider errors surface cleanly.

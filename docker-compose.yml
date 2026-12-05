@@ -26,6 +26,8 @@ services:
       ROVIK_PROXY_PORT: "8788"
       LAYA_SIDECAR_HOST: 127.0.0.1
       LAYA_SIDECAR_PORT: "8777"
+      # Conservative judge timeout for CPU inference (~2.3s on demanding prompts)
+      LAYA_JUDGE_TIMEOUT_S: ${LAYA_JUDGE_TIMEOUT_S:-10}
       # Judge stays on container loopback — single-container default is correct.
       # ROVIK_JUDGE_URL: http://127.0.0.1:8777/predict   (default, do not set)
       # ---- routing targets (override every one for your machine) ----

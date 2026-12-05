@@ -268,6 +268,8 @@ Rovik's core finding is that generic classifier leaderboards don't transfer to y
    ```
    Pick the `LAYA_THRESH_HARD` cutoff from the precision/coverage table (e.g., `0.8` for a 35B MoE local tier, or `0.5`–`0.6` for a smaller 7B–14B local model), set it in `rovik.env`, and set `LAYA_MODEL_PATH=checkpoints/laya-ft`.
 
+   > **Important:** Per-deployment threshold sweeps are **mandatory** — default cutoffs (`0.8`, `0.55`, `0.7`) are placeholders, and clamped-temperature buckets (`RuntimeWarning` in `rovik status`) make raw probabilities uncalibrated. See [docs/calibration-evidence.md](docs/calibration-evidence.md) for real third-party CPU validation measurements (trivial prompts scoring `0.62`–`0.73` vs `0.94` for multi-step debugging).
+
 5. **Close the loop asynchronously (optional):** Extract deterministic runtime signals (`tool_error`, `user_retry`, `explicit_success`) from agent transcripts and enrich your shadow ledger offline:
    ```bash
    rovik outcomes extract path/to/transcript.log
@@ -345,14 +347,15 @@ Settings are read in order: **process environment → `rovik.env` (or `--config`
 | `ROVIK_FALLBACK_ROUTE` | `local` | Route when the sidecar fails (`local` or `escalate`) |
 | `ROVIK_LOG_DIR` | `data` | Directory for `proxy_log.jsonl`, `shadow_log.jsonl`, and datasets |
 | `LAYA_MODEL_PATH` | `checkpoints/cold-test` | Path to your trained Laya checkpoint directory |
-| `LAYA_THRESH_HARD` | `0.8` | Escalate when `P(score >= 1) >= cutoff` |
+| `LAYA_THRESH_HARD` | `0.8` | Escalate when `P(score >= 1) >= cutoff` (placeholder — run `rovik sweep`; see [calibration-evidence.md](docs/calibration-evidence.md)) |
+| `LAYA_JUDGE_TIMEOUT_S` | `10` | Judge HTTP timeout in seconds (raise on slow CPU containers if `rovik start` warns) |
 | `LAYA_CLEAR_CACHE_EVERY` | `10` | Clear MLX Metal buffer pool every N sidecar predictions (`0` disables) |
 
 **Privacy & fail-safe guarantees (see [SECURITY.md](SECURITY.md) & [DESIGN.md §4.1](DESIGN.md#41-the-router-servingproxypy--and-how-to-see-who-answered)):**
 - Prompts routed locally stay on loopback (`127.0.0.1`); nothing calls external APIs unless escalated.
 - API keys are never passed to the Laya sidecar and never written into `rovik.env` by `rovik init`. At proxy startup (`rovik start` / `rovik proxy`), Rovik logs which source supplied `ROVIK_ESC_KEYNAME` (`env` vs `env-file`, never the value) and warns if a shell-exported key or `ROVIK_*` env var overrides your config file.
 - Route tags (`[🟢 LOCAL · 35B-A3B]`, `[⚡ ESCALATED · GLM 5.3]`) are stripped from assistant history before forwarding upstream.
-- If the sidecar is stopped or times out (`2s`), Rovik falls back to `ROVIK_FALLBACK_ROUTE=local` so a broken classifier never causes silent cloud spend.
+- If the sidecar is stopped or exceeds `LAYA_JUDGE_TIMEOUT_S` (default `10s`), Rovik falls back to `ROVIK_FALLBACK_ROUTE=local` and records fallback reason metadata (`rovik.fallback_reason`, `empty_reply`, `X-Rovik-Fallback-Reason`) so empty fail-safe local replies are not confused with normal answers.
 - Escalated frontier upstream failures (for example HTTP `401`/`403` auth errors or timeouts) **fail loudly** (`502` / SSE error including the upstream response body and key-source hint) rather than silently downgrading hard requests back to local.
 - `rovik init`, `rovik start`, and `rovik sidecar` preflight `laya_mlx` (or `laya` for CPU) plus `LAYA_MODEL_PATH`, and `rovik status` surfaces any sidecar `RuntimeWarning` (such as temperature-clamping calibration notices).
 
@@ -397,6 +400,9 @@ rovik/
 ├── assets/
 │   ├── banner.png                  # Rovik header banner
 │   └── dashboard-screenshot.png    # live savings dashboard screenshot
+├── docs/
+│   ├── calibration-evidence.md     # CPU calibration table & timeout findings
+│   └── docker.md                   # single-container Docker setup & runbook
 ├── rovik/
 │   ├── __init__.py                 # package version
 │   ├── __main__.py                 # `python -m rovik` entrypoint

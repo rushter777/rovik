@@ -561,6 +561,112 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(len(logged_recs), 1)
         self.assertIn("User not found.", logged_recs[0]["error"])
 
+    def test_slow_sidecar_within_configured_timeout_gets_verdict_not_fallback(self):
+        import time as _time
+
+        posted_urls = []
+        logged_recs = []
+
+        class _SlowJudgeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(
+                    {
+                        "answers": {
+                            "tools_file": {"type": "noul", "noul": 0.1},
+                            "tools_terminal": {"type": "noul", "noul": 0.2},
+                            "tools_web": {"type": "noul", "noul": 0.1},
+                            "needs_verification": {"type": "noul", "noul": 0.9},
+                            "difficulty": {"probabilities": {"0": 0.06, "1": 0.94}},
+                        }
+                    }
+                ).encode("utf-8")
+
+        def delayed_judge_urlopen(req, timeout=None):
+            delay_s = 0.12
+            if timeout is not None and float(timeout) < delay_s:
+                _time.sleep(float(timeout))
+                raise TimeoutError("judge timed out")
+            _time.sleep(delay_s)
+            return _SlowJudgeResp()
+
+        def fake_post(url, payload, headers, timeout_s=300):
+            posted_urls.append(url)
+            return {
+                "id": "chatcmpl-esc-slow",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": "Root cause found."}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+
+        req = _FakeRequest({"messages": [{"role": "user", "content": "Diagnose 503 outage"}], "stream": False})
+        with unittest.mock.patch.dict(os.environ, {"LAYA_JUDGE_TIMEOUT_S": "0.5"}, clear=False), \
+                unittest.mock.patch.object(proxy, "ESC_ENABLED", True), \
+                unittest.mock.patch.object(proxy.laya_hook.urllib.request, "urlopen", side_effect=delayed_judge_urlopen), \
+                unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy, "_esc_headers", return_value={"Content-Type": "application/json"}), \
+                unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+            resp = asyncio.run(proxy.chat(req))
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(posted_urls, [proxy.ESC_URL])
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertNotIn("rovik", body)
+        self.assertTrue(body["choices"][0]["message"]["content"].startswith(proxy.TAG_ESC))
+        self.assertEqual(logged_recs[0]["decision"], "escalate")
+        self.assertEqual(logged_recs[0]["source"], "laya")
+        self.assertAlmostEqual(logged_recs[0]["p_hard"], 0.94, places=4)
+
+    def test_slow_sidecar_exceeding_timeout_records_fallback_metadata_on_empty_local_reply(self):
+        import time as _time
+
+        posted_urls = []
+        logged_recs = []
+
+        def timing_out_judge_urlopen(req, timeout=None):
+            delay_s = 0.12
+            if timeout is not None and float(timeout) < delay_s:
+                _time.sleep(float(timeout))
+                raise TimeoutError("judge timed out")
+            raise AssertionError(f"Expected timeout < {delay_s}, got {timeout}")
+
+        def fake_post(url, payload, headers, timeout_s=300):
+            posted_urls.append(url)
+            return {
+                "id": "chatcmpl-empty-fallback",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 96},
+            }
+
+        req = _FakeRequest({"messages": [{"role": "user", "content": "Diagnose 503 outage"}], "stream": False})
+        with unittest.mock.patch.dict(os.environ, {"LAYA_JUDGE_TIMEOUT_S": "0.05"}, clear=False), \
+                unittest.mock.patch.object(proxy, "FALLBACK_ROUTE", "local"), \
+                unittest.mock.patch.object(proxy.laya_hook.urllib.request, "urlopen", side_effect=timing_out_judge_urlopen), \
+                unittest.mock.patch.object(proxy, "_post", side_effect=fake_post), \
+                unittest.mock.patch.object(proxy, "_log", side_effect=logged_recs.append):
+            resp = asyncio.run(proxy.chat(req))
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(posted_urls, [proxy.LOCAL_URL])
+        body = json.loads(resp.body.decode("utf-8"))
+        self.assertEqual(body["choices"][0]["message"]["content"], "")
+        self.assertEqual(body["rovik"]["fallback"], True)
+        self.assertEqual(body["rovik"]["rule"], "judge-failed-local")
+        self.assertEqual(body["rovik"]["fallback_reason"], "judge-timeout")
+        self.assertTrue(body["rovik"]["empty_reply"])
+        self.assertEqual(body["rovik"]["finish_reason"], "length")
+        self.assertEqual(resp.headers.get("x-rovik-route-rule"), "judge-failed-local")
+        self.assertEqual(resp.headers.get("x-rovik-fallback-reason"), "judge-timeout")
+        self.assertEqual(logged_recs[0]["rule"], "judge-failed-local")
+        self.assertEqual(logged_recs[0]["fallback_reason"], "judge-timeout")
+        self.assertTrue(logged_recs[0]["empty_reply"])
+
 
 class _FakeSSEStream:
     """Minimal context-manager mock for urllib.request.urlopen returning raw SSE byte lines."""
@@ -863,6 +969,8 @@ class TestEndpoints(unittest.TestCase):
         self.assertTrue(health["ok"])
         self.assertEqual(health["proxy"], "rovik")
         self.assertIn("fallback_route", health)
+        self.assertIn("judge_timeout_s", health)
+        self.assertGreater(health["judge_timeout_s"], 0)
         self.assertIn("esc_enabled", health)
         self.assertEqual(health["esc_failure_policy"], "fail-loud")
         self.assertIn("esc_key", health)

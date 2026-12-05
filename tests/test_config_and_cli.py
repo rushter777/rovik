@@ -288,6 +288,7 @@ class TestProcessLifecycle(unittest.TestCase):
                         "local": "http://127.0.0.1:8082/v1/chat/completions",
                         "judge": "http://127.0.0.1:18777/predict",
                         "fallback_route": "local",
+                        "judge_timeout_s": 10.0,
                         "esc_failure_policy": "fail-loud",
                         "esc_key": {"name": "OPENROUTER_API_KEY", "source": "env", "env_file": "", "conflict": True},
                         "warnings": ["OPENROUTER_API_KEY conflict warning"],
@@ -304,6 +305,7 @@ class TestProcessLifecycle(unittest.TestCase):
                     unittest.mock.patch.object(process, "run_preflight", return_value=ok_pf), \
                     unittest.mock.patch.object(process, "_find_pids_by_port", return_value=[]), \
                     unittest.mock.patch.object(process, "_probe_json", side_effect=fake_probe), \
+                    unittest.mock.patch.object(process, "_measure_judge_latency", return_value=(0.05, None)), \
                     unittest.mock.patch.object(process.subprocess, "Popen", side_effect=fake_popen):
                 rc = process.start_services(base_env=env, wait=True, timeout_s=5.0, print_fn=logs.append)
                 self.assertEqual(rc, 0)
@@ -311,6 +313,7 @@ class TestProcessLifecycle(unittest.TestCase):
                 self.assertTrue(os.path.isfile(os.path.join(tmpdir, "sidecar.pid")))
                 self.assertTrue(os.path.isfile(os.path.join(tmpdir, "proxy.pid")))
                 out = "\n".join(logs)
+                self.assertIn("Judge probe: 0.05s (LAYA_JUDGE_TIMEOUT_S=10s)", out)
                 self.assertIn("Treat confidence as uncalibrated".lower(), out.lower())
                 self.assertIn("OPENROUTER_API_KEY conflict warning", out)
 
@@ -321,6 +324,7 @@ class TestProcessLifecycle(unittest.TestCase):
                 st_out = "\n".join(status_logs)
                 self.assertIn("Sidecar: healthy", st_out)
                 self.assertIn("Proxy:   healthy", st_out)
+                self.assertIn("timeout=10s", st_out)
                 self.assertIn("clamping temperature[1]: treat confidence as uncalibrated", st_out)
                 self.assertIn("OPENROUTER_API_KEY conflict warning", st_out)
 
@@ -360,6 +364,47 @@ class TestProcessLifecycle(unittest.TestCase):
         out = "\n".join(logs)
         self.assertIn("unloaded (503)", out)
         self.assertIn("bad temp", out)
+
+    def test_start_warns_when_judge_probe_approaches_or_exceeds_timeout(self):
+        for measured_s, expected_phrase in (
+            (1.6, "approaching LAYA_JUDGE_TIMEOUT_S"),
+            (2.3, "exceeding LAYA_JUDGE_TIMEOUT_S"),
+        ):
+            with self.subTest(measured_s=measured_s), tempfile.TemporaryDirectory() as tmpdir:
+                env = {
+                    "ROVIK_LOG_DIR": tmpdir,
+                    "LAYA_SIDECAR_HOST": "127.0.0.1",
+                    "LAYA_SIDECAR_PORT": "18777",
+                    "ROVIK_PROXY_HOST": "127.0.0.1",
+                    "ROVIK_PROXY_PORT": "18788",
+                    "LAYA_JUDGE_TIMEOUT_S": "2.0",
+                }
+                ok_pf = preflight.PreflightResult(
+                    ok=True, laya_backend="laya_mlx", model_path="checkpoints/cold-test", model_exists=True
+                )
+
+                def fake_probe(url, timeout_s=2.0):
+                    if ":18777/health" in url:
+                        return 200, {"ok": True, "model": "ckpt", "warnings": []}, None
+                    if ":18788/health" in url:
+                        return 200, {
+                            "ok": True,
+                            "proxy": "rovik",
+                            "judge_timeout_s": 2.0,
+                            "esc_key": {"name": "OPENROUTER_API_KEY", "source": "env"},
+                            "warnings": [],
+                        }, None
+                    return None, None, "unexpected"
+
+                logs: list[str] = []
+                with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                        unittest.mock.patch.object(process, "run_preflight", return_value=ok_pf), \
+                        unittest.mock.patch.object(process, "_probe_json", side_effect=fake_probe), \
+                        unittest.mock.patch.object(process, "_measure_judge_latency", return_value=(measured_s, None)):
+                    rc = process.start_services(base_env=env, wait=True, timeout_s=5.0, print_fn=logs.append)
+                self.assertEqual(rc, 0)
+                out = "\n".join(logs)
+                self.assertIn(expected_phrase, out)
 
 
 class TestCLI(unittest.TestCase):
