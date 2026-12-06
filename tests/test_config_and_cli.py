@@ -406,6 +406,65 @@ class TestProcessLifecycle(unittest.TestCase):
                 out = "\n".join(logs)
                 self.assertIn(expected_phrase, out)
 
+    def test_get_endpoints_maps_wildcard_bind_hosts_to_loopback(self):
+        env = {
+            "LAYA_SIDECAR_HOST": "0.0.0.0",
+            "LAYA_SIDECAR_PORT": "8777",
+            "ROVIK_PROXY_HOST": "0.0.0.0",
+            "ROVIK_PROXY_PORT": "8788",
+        }
+        with unittest.mock.patch.dict(os.environ, env, clear=True):
+            ep = process.get_endpoints()
+        self.assertEqual(ep["sidecar_host"], "0.0.0.0")
+        self.assertEqual(ep["proxy_host"], "0.0.0.0")
+        self.assertEqual(ep["sidecar_health_url"], "http://127.0.0.1:8777/health")
+        self.assertEqual(ep["sidecar_predict_url"], "http://127.0.0.1:8777/predict")
+        self.assertEqual(ep["proxy_health_url"], "http://127.0.0.1:8788/health")
+        self.assertEqual(ep["proxy_stats_url"], "http://127.0.0.1:8788/stats")
+
+    def test_docker_entrypoint_runs_wait_mode_for_judge_probe(self):
+        entrypoint_path = os.path.join(config.REPO_ROOT, "docker-entrypoint.sh")
+        with open(entrypoint_path, "r", encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("python -m rovik start", text)
+        self.assertIn("--skip-preflight", text)
+        self.assertNotIn("--no-wait", text)
+
+    def test_start_respects_rovik_skip_preflight_env(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {
+                "ROVIK_LOG_DIR": tmpdir,
+                "ROVIK_SKIP_PREFLIGHT": "1",
+                "LAYA_SIDECAR_HOST": "127.0.0.1",
+                "LAYA_SIDECAR_PORT": "18777",
+                "ROVIK_PROXY_HOST": "127.0.0.1",
+                "ROVIK_PROXY_PORT": "18788",
+            }
+
+            def fake_probe(url, timeout_s=2.0):
+                if ":18777/health" in url:
+                    return 200, {"ok": True, "model": "ckpt", "warnings": []}, None
+                if ":18788/health" in url:
+                    return 200, {
+                        "ok": True,
+                        "proxy": "rovik",
+                        "judge_timeout_s": 10.0,
+                        "esc_key": {"name": "OPENROUTER_API_KEY", "source": "env"},
+                        "warnings": [],
+                    }, None
+                return None, None, "unexpected"
+
+            logs: list[str] = []
+            with unittest.mock.patch.dict(os.environ, env, clear=True), \
+                    unittest.mock.patch.object(
+                        process, "run_preflight", side_effect=AssertionError("preflight should be skipped")
+                    ), \
+                    unittest.mock.patch.object(process, "_probe_json", side_effect=fake_probe), \
+                    unittest.mock.patch.object(process, "_measure_judge_latency", return_value=(0.12, None)):
+                rc = process.start_services(base_env=env, wait=True, timeout_s=5.0, print_fn=logs.append)
+            self.assertEqual(rc, 0)
+            self.assertIn("Judge probe: 0.12s (LAYA_JUDGE_TIMEOUT_S=10s)", "\n".join(logs))
+
 
 class TestCLI(unittest.TestCase):
     def test_config_command_loads_file_and_redacts_secrets(self):

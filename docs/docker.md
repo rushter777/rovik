@@ -93,8 +93,12 @@ self-contained. Bring your own trained checkpoint by dropping it into the
   — or needs an export/Hub-id step — is unverified. First boot's synthetic
   train answers it empirically: if that works, your own checkpoint in the same
   format works.
-- **`rovik start --no-wait`** — the flag exists in `start_services(wait=False)`;
-  confirm the CLI spelling on the first real run.
+- **`rovik start` wait & startup latency probe** — `docker-entrypoint.sh`
+  runs `python -m rovik start --skip-preflight --timeout "${ROVIK_START_TIMEOUT:-90}"`
+  so `rovik start` waits for the in-container sidecar and proxy `/health`
+  endpoints, runs the startup judge latency probe, and logs `Judge probe: ...`
+  (and any timeout warnings) to `docker logs rovik` without blocking on
+  external siblings.
 - Preflight skip also skips checkpoint sanity checks — run
   `python -m rovik config` inside the container if you want the look.
 

@@ -34,21 +34,28 @@ def log_file_path(service: str, log_dir: str | None = None) -> str:
     return os.path.join(base, f"{service}.log")
 
 
+def _probe_host(host: str) -> str:
+    """Map wildcard bind addresses to loopback for local HTTP probes."""
+    return "127.0.0.1" if host in ("", "0.0.0.0", "::", "[::]") else host
+
+
 def get_endpoints() -> dict[str, str | int]:
     """Resolve sidecar and proxy bind endpoints from current environment."""
     sidecar_host = os.environ.get("LAYA_SIDECAR_HOST", "127.0.0.1").strip() or "127.0.0.1"
     sidecar_port = int(os.environ.get("LAYA_SIDECAR_PORT", "8777").strip() or "8777")
     proxy_host = os.environ.get("ROVIK_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1"
     proxy_port = int(os.environ.get("ROVIK_PROXY_PORT", "8788").strip() or "8788")
+    sidecar_probe = _probe_host(sidecar_host)
+    proxy_probe = _probe_host(proxy_host)
     return {
         "sidecar_host": sidecar_host,
         "sidecar_port": sidecar_port,
-        "sidecar_health_url": f"http://{sidecar_host}:{sidecar_port}/health",
-        "sidecar_predict_url": f"http://{sidecar_host}:{sidecar_port}/predict",
+        "sidecar_health_url": f"http://{sidecar_probe}:{sidecar_port}/health",
+        "sidecar_predict_url": f"http://{sidecar_probe}:{sidecar_port}/predict",
         "proxy_host": proxy_host,
         "proxy_port": proxy_port,
-        "proxy_health_url": f"http://{proxy_host}:{proxy_port}/health",
-        "proxy_stats_url": f"http://{proxy_host}:{proxy_port}/stats",
+        "proxy_health_url": f"http://{proxy_probe}:{proxy_port}/health",
+        "proxy_stats_url": f"http://{proxy_probe}:{proxy_port}/stats",
         "proxy_base_url": f"http://{proxy_host}:{proxy_port}/v1",
         "proxy_dashboard_url": f"http://{proxy_host}:{proxy_port}/",
     }
@@ -326,7 +333,9 @@ def start_services(
     print_fn=print,
 ) -> int:
     """Preflight and launch backgrounded sidecar and proxy processes."""
-    if not skip_preflight:
+    env_skip = os.environ.get("ROVIK_SKIP_PREFLIGHT", "").strip().lower() in ("1", "true", "yes")
+    effective_skip = skip_preflight or env_skip
+    if not effective_skip:
         res = run_preflight(check_serving=True)
         if not res.ok:
             print_fn("Rovik preflight failed — refusing to start:")
@@ -340,7 +349,7 @@ def start_services(
     os.makedirs(log_dir, exist_ok=True)
     ep = get_endpoints()
     child_env = dict(base_env) if base_env is not None else os.environ.copy()
-    if skip_preflight:
+    if effective_skip:
         child_env["ROVIK_SKIP_PREFLIGHT"] = "1"
 
     # 1. Start Laya sidecar

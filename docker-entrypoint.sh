@@ -11,6 +11,12 @@ cd /app
 # fail loud at the routing layer instead (ROVIK_FALLBACK_ROUTE=local).
 export ROVIK_SKIP_PREFLIGHT=1
 
+stop() {
+  python -m rovik stop || true
+  exit 0
+}
+trap stop INT TERM
+
 # First boot: no checkpoint in the volume yet -> build the documented
 # synthetic toy checkpoint (README "1-minute smoke run") so the container
 # is self-contained and testable with zero external dependencies.
@@ -25,13 +31,9 @@ if [ ! -d "${LAYA_MODEL_PATH:-}" ]; then
     --output /app/data/cold_metrics.json
 fi
 
-python -m rovik start --no-wait
-
-stop() {
-  python -m rovik stop || true
-  exit 0
-}
-trap stop INT TERM
+# Wait for in-container sidecar + proxy health so `rovik start` runs the
+# startup judge latency probe and logs the measurement/warnings to stdout.
+python -m rovik start --skip-preflight --timeout "${ROVIK_START_TIMEOUT:-90}"
 
 # Reap children and keep PID 1 alive while the managed services run.
 while :; do sleep 3600 & wait $!; done
