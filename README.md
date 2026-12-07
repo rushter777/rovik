@@ -1,12 +1,12 @@
 # Rovik
 
-![Rovik — local-first AI model router](assets/banner.png)
+![Rovik: local-first AI model router](assets/banner.png)
 
 **Send easy prompts to your free local model, escalate hard ones to a frontier API, and track what you saved.**
 
 Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent harness. A tiny ~400M classifier (**Laya**) reads each prompt on your own hardware in ~40ms, routes routine work to your local LLM, and passes genuinely demanding work to your chosen frontier model.
 
-> **Status:** Experimental (`v0.2`) on Apple Silicon (macOS). The same routing architecture has run daily behind a local-first Hermes agent profile on single-turn completions, streaming SSE, and tool-carrying OpenAI Chat Completions payloads (`/v1/chat/completions` — simple tool calls stay local; hard multi-step chains escalate); this repo is its cleaned-up continuation, verified end-to-end from a clean clone but not yet soak-tested on live traffic. Harnesses speaking Anthropic Messages (`/v1/messages`, e.g. Claude Code) or OpenAI Responses (`/v1/responses`, e.g. current Codex CLI) are not natively supported yet (see [§2](#2-run-it-in-your-agent) & [DESIGN.md §5](DESIGN.md#5-status-open-problems--troubleshooting)).
+> **Status:** Experimental (`v0.2`). Runs daily on the author's Apple Silicon Mac behind a local-first Hermes agent profile on single-turn completions, streaming SSE, and tool-carrying OpenAI Chat Completions payloads (`/v1/chat/completions`, where simple tool calls stay local and hard multi-step chains escalate; this repo is its cleaned-up continuation, verified end-to-end from a clean clone but not yet soak-tested on live traffic). Verified end-to-end on a third-party Linux/Docker host (escalation leg, tool-carrying agent loop, 87/87 tests in-container), and runs on any Docker host including Windows via the [Docker (any OS)](#docker-any-os) container recipe. Harnesses speaking Anthropic Messages (`/v1/messages`, e.g. Claude Code) or OpenAI Responses (`/v1/responses`, e.g. current Codex CLI) are not natively supported yet (see [Harnesses Not Supported Natively Yet](#harnesses-not-supported-natively-yet-protocol-gaps) & [DESIGN.md §5](DESIGN.md#5-status-open-problems--troubleshooting)).
 > **Looking for the methodology, benchmarks, and why Rovik works this way?** Read [DESIGN.md](DESIGN.md).
 
 ```text
@@ -26,7 +26,7 @@ Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent
 
 ![Rovik dashboard: route mix donut, estimated savings, and recent decisions with per-decision p_hard scores and LOCAL/ESCALATED pills.](assets/dashboard-screenshot.png)
 
-*Live dashboard served directly by the proxy at `/` (zero-config, no separate server) — showing both paths in one frame: a famous-but-simple prompt (Riemann, `p_hard 0.52` → local) and a hard multi-step debugging task (`p_hard 0.87` → escalated).*
+*Live dashboard served directly by the proxy at `/` (zero-config, no separate server), showing both paths in one frame: a famous-but-simple prompt (Riemann, `p_hard 0.52` → local) and a hard multi-step debugging task (`p_hard 0.87` → escalated).*
 
 ---
 
@@ -35,6 +35,7 @@ Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent
 - [The Three Model Roles](#the-three-model-roles)
 - [1. Quick Start (5 minutes)](#1-quick-start-5-minutes)
 - [2. Run It in Your Agent](#2-run-it-in-your-agent)
+  - [Harnesses Not Supported Natively Yet (Protocol Gaps)](#harnesses-not-supported-natively-yet-protocol-gaps)
 - [3. Bring Your Own Data (Training on Your Prompts)](#3-bring-your-own-data-training-on-your-prompts)
 - [Docker (any OS)](#docker-any-os)
 - [4. Reference Local Model Setups](#4-reference-local-model-setups)
@@ -48,8 +49,8 @@ Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent
 
 Rovik separates three distinct jobs so smaller local hardware works well too:
 
-1. **Local Model (Tier 1 — live answering):** Answers routine prompts for free on your hardware. Can be any size that fits your machine (7B, 14B, 35B, etc.)—smaller models simply use a lower `LAYA_THRESH_HARD` cutoff (for example `0.5`–`0.6` instead of `0.8`) so Rovik escalates sooner.
-2. **Frontier Model (Tier 2 — escalation):** Answers prompts flagged as hard, or handles fallback if your local model errors out (OpenRouter, OpenAI, or any OpenAI-compatible endpoint).
+1. **Local Model (Tier 1, live answering):** Answers routine prompts for free on your hardware. Can be any size that fits your machine (7B, 14B, 35B, etc.). Smaller models simply use a lower `LAYA_THRESH_HARD` cutoff (for example `0.5`–`0.6` instead of `0.8`) so Rovik escalates sooner.
+2. **Frontier Model (Tier 2, escalation):** Answers prompts flagged as hard, or handles fallback if your local model errors out (OpenRouter, OpenAI, or any OpenAI-compatible endpoint).
 3. **Labeling Teacher (training-time only):** Labels your historical prompt corpus once so Laya learns *your* workload. Use a ≥30B local model or point temporarily at your frontier API (labeling 500–1,000 short prompts costs very little).
 
 ---
@@ -57,6 +58,9 @@ Rovik separates three distinct jobs so smaller local hardware works well too:
 ## 1. Quick Start (5 minutes)
 
 ### Install
+
+**On Apple Silicon (macOS)?** Continue below.
+**On Windows or Linux (any Docker host)?** Jump to [Docker (any OS)](#docker-any-os): same router, container recipe, third-party verified, no Mac required.
 
 ```bash
 git clone https://github.com/rushter777/rovik.git
@@ -96,7 +100,7 @@ rovik train --data data/synthetic/synthetic_corpus.jsonl --output-dir checkpoint
 rovik eval --checkpoint checkpoints/cold-test --data data/synthetic/synthetic_corpus.jsonl --output eval/cold_metrics.json
 ```
 
-*(Already trained a Laya checkpoint earlier? Just point `LAYA_MODEL_PATH` in `rovik.env` at it—no retraining required.)*
+*(Already trained a Laya checkpoint earlier? Just point `LAYA_MODEL_PATH` in `rovik.env` at it; no retraining required. Running in Docker? First boot automatically trains and evaluates this synthetic toy checkpoint when its checkpoint volume is empty.)*
 
 ### Start, wire, verify
 
@@ -141,19 +145,19 @@ rovik harness hermes    # or: opencode | aider | continue | generic | all
 ### Generic recipe (`/v1/chat/completions`)
 
 - **`base_url`:** `http://127.0.0.1:8788/v1`
-- **`model`:** Any placeholder string (for example `rovik-proxy` or your local model's name) — the proxy overwrites the incoming `model` field per tier with `ROVIK_LOCAL_MODEL` or `ROVIK_ESC_MODEL`.
-- **`api_key`:** Any dummy string (for example `no-key-needed`) — the proxy is loopback-only; the frontier key (`ROVIK_ESC_KEYNAME`, default `OPENROUTER_API_KEY`) is read by the proxy process from its own environment or `ROVIK_ENV_FILE`, never from the client.
+- **`model`:** Any placeholder string (for example `rovik-proxy` or your local model's name); the proxy overwrites the incoming `model` field per tier with `ROVIK_LOCAL_MODEL` or `ROVIK_ESC_MODEL`.
+- **`api_key`:** Any dummy string (for example `no-key-needed`); the proxy is loopback-only, and the frontier key (`ROVIK_ESC_KEYNAME`, default `OPENROUTER_API_KEY`) is read by the proxy process from its own environment or `ROVIK_ENV_FILE`, never from the client.
 
 > **Verification scope:** The same routing architecture has run daily behind a local-first Hermes agent profile; this repo is its cleaned-up continuation, verified end-to-end from a clean clone (including generic OpenAI SDK calls) but not yet soak-tested on live traffic. The OpenCode, Aider, and Continue examples below follow each tool's documented `/v1/chat/completions` configuration syntax.
 
 ### Hermes
 
-The same routing architecture has run daily behind a local-first Hermes agent profile; the model block below is the profile configuration used with it and works for any Hermes profile pointing at this proxy:
+The same routing architecture has run daily behind a local-first Hermes agent profile. Any placeholder string works for `default` (for example `rovik-proxy`), because the proxy overwrites `model` per tier with `ROVIK_LOCAL_MODEL` or `ROVIK_ESC_MODEL`:
 
 ```yaml
 # ~/.hermes/profiles/<your-agent-profile>/config.yaml
 model:
-  default: Qwen3.6-35B-A3B-UD-Q4_K_XL   # any placeholder — proxy overwrites with ROVIK_LOCAL_MODEL / ROVIK_ESC_MODEL
+  default: rovik-proxy                  # any placeholder; proxy overwrites with ROVIK_LOCAL_MODEL / ROVIK_ESC_MODEL
   provider: custom
   base_url: http://127.0.0.1:8788/v1     # the Rovik proxy
   api_key: no-key-needed                 # loopback, no auth on the proxy
@@ -227,7 +231,7 @@ See [DESIGN.md §5](DESIGN.md#5-status-open-problems--troubleshooting) for track
 
 ## 3. Bring Your Own Data (Training on Your Prompts)
 
-Rovik's core finding is that generic classifier leaderboards don't transfer to your tasks—fine-tuning Laya on **your own prompts** is where the accuracy comes from.
+Rovik's core finding is that generic classifier leaderboards don't transfer to your tasks: fine-tuning Laya on **your own prompts** is where the accuracy comes from.
 
 ### Where does your corpus come from?
 
@@ -268,7 +272,7 @@ Rovik's core finding is that generic classifier leaderboards don't transfer to y
    ```
    Pick the `LAYA_THRESH_HARD` cutoff from the precision/coverage table (e.g., `0.8` for a 35B MoE local tier, or `0.5`–`0.6` for a smaller 7B–14B local model), set it in `rovik.env`, and set `LAYA_MODEL_PATH=checkpoints/laya-ft`.
 
-   > **Important:** Per-deployment threshold sweeps are **mandatory** — default cutoffs (`0.8`, `0.55`, `0.7`) are placeholders, and clamped-temperature buckets (`RuntimeWarning` in `rovik status`) make raw probabilities uncalibrated. See [docs/calibration-evidence.md](docs/calibration-evidence.md) for real third-party CPU validation measurements (trivial prompts scoring `0.62`–`0.73` vs `0.94` for multi-step debugging).
+   > **Important:** Per-deployment threshold sweeps are **mandatory**: default cutoffs (`0.8`, `0.55`, `0.7`) are placeholders, and clamped-temperature buckets (`RuntimeWarning` in `rovik status`) make raw probabilities uncalibrated. See [docs/calibration-evidence.md](docs/calibration-evidence.md) for real third-party CPU validation measurements (trivial prompts scoring `0.62`–`0.73` vs `0.94` for multi-step debugging).
 
 5. **Close the loop asynchronously (optional):** Extract deterministic runtime signals (`tool_error`, `user_retry`, `explicit_success`) from agent transcripts and enrich your shadow ledger offline:
    ```bash
@@ -280,17 +284,26 @@ Rovik's core finding is that generic classifier leaderboards don't transfer to y
 
 ## Docker (any OS)
 
-The full quick start above assumes Apple Silicon (the reference deployment runs MLX). The repo also ships a **container recipe** — `Dockerfile`, `docker-entrypoint.sh`, `docker-compose.yml` — that runs the same router on any host with Docker, including **Windows and Linux** with no code changes to the routing layer:
+The full quick start above assumes Apple Silicon (the reference deployment runs MLX). The repo also ships a **container recipe** (`Dockerfile`, `docker-entrypoint.sh`, `docker-compose.yml`) that runs the same router on any host with Docker, including **Windows and Linux**, with no code changes to the routing layer:
 
-- One container runs the **entire managed lifecycle** (Laya CPU sidecar `:8777` + proxy `:8788`) via `rovik start`/`rovik stop`, so the repo's loopback defaults stay correct — no cross-container networking.
+- One container runs the **entire managed lifecycle** (Laya CPU sidecar `:8777` + proxy `:8788`) via `rovik start`/`rovik stop`, so the repo's loopback defaults stay correct with no cross-container networking.
 - The **`laya` CPU/PyTorch backend** (PyPI, Apache-2.0) replaces `laya-mlx`; MLX never installs off Apple Silicon. A 400M classifier on CPU is a non-event.
 - The **local LLM stays outside the container** (sibling Ollama container, or the host GPU reached via `host.docker.internal`); the container routes, it doesn't generate.
-- Agent harnesses on the same docker network point at `http://rovik:8788/v1` — the Hermes config in [§2](#2-run-it-in-your-agent) is identical apart from the host.
+- Agent harnesses on the same docker network point at `http://rovik:8788/v1` (the Hermes config in [§2](#2-run-it-in-your-agent) is identical apart from the host).
 
 ```bash
+# 1. Build and start: first boot trains the toy checkpoint self-contained and logs Judge probe timing
+# (Add ROVIK_ESC_ENABLED=1 to opt in to frontier escalation; off by default)
 git clone https://github.com/rushter777/rovik.git && cd rovik
 docker compose build && docker compose up -d
-# first boot: no checkpoint in the volume -> trains the synthetic toy one, self-contained
+docker compose logs rovik | grep -E "Judge probe|WARNING"
+
+# 2. Open the live dashboard via the published port (8788 default, or ROVIK_PORT=18788 if 8788 is busy)
+open http://localhost:18788/            # or http://localhost:8788/ with default ROVIK_PORT
+
+# 3. Point a host-native agent (or reach a host-native LLM via host.docker.internal) at the published proxy:
+#    Host-native agent: http://127.0.0.1:${ROVIK_PORT:-8788}/v1  (or http://host.docker.internal:8788/v1)
+#    Sibling container on the same Compose network: http://rovik:8788/v1
 ```
 
 **Status:** Verified on a third-party Linux/Docker host (build, health, startup judge latency probe, local and frontier routing legs, Hermes tool-using agent loop, and the full 87-test suite inside the Linux CPU image); the macOS Apple Silicon path is the author's daily driver. Note that the MLX fast path (~40ms) is macOS-only: Linux and Windows containers run the CPU/PyTorch `laya` backend (which takes ~1.8-2.3s per prediction on CPU, so the default `LAYA_JUDGE_TIMEOUT_S=10` and per-deployment threshold calibration apply - see [calibration-evidence.md](docs/calibration-evidence.md)). Bind rules, secret plumbing (`env_file`, never in a layer), volume-ownership initialization, and the in-container test recipe live in [docs/docker.md](docs/docker.md).
@@ -347,7 +360,7 @@ Settings are read in order: **process environment → `rovik.env` (or `--config`
 | `ROVIK_FALLBACK_ROUTE` | `local` | Route when the sidecar fails (`local` or `escalate`) |
 | `ROVIK_LOG_DIR` | `data` | Directory for `proxy_log.jsonl`, `shadow_log.jsonl`, and datasets |
 | `LAYA_MODEL_PATH` | `checkpoints/cold-test` | Path to your trained Laya checkpoint directory |
-| `LAYA_THRESH_HARD` | `0.8` | Escalate when `P(score >= 1) >= cutoff` (placeholder — run `rovik sweep`; see [calibration-evidence.md](docs/calibration-evidence.md)) |
+| `LAYA_THRESH_HARD` | `0.8` | Escalate when `P(score >= 1) >= cutoff` (placeholder: run `rovik sweep`; see [calibration-evidence.md](docs/calibration-evidence.md)) |
 | `LAYA_JUDGE_TIMEOUT_S` | `10` | Judge HTTP timeout in seconds (raise on slow CPU containers if `rovik start` warns) |
 | `LAYA_CLEAR_CACHE_EVERY` | `10` | Clear MLX Metal buffer pool every N sidecar predictions (`0` disables) |
 
@@ -365,7 +378,7 @@ Settings are read in order: **process environment → `rovik.env` (or `--config`
 
 On ~1,500 real assistant tasks, fine-tuned Laya achieved **79.6%–85.5%** accuracy on the tool gates (`tools_file`, `tools_terminal`, `tools_web`) and **81.2% precision** at 6.3% coverage on the `P(hard) >= 0.8` escalation flag (3.7× the 22% base rate), running in ~40ms on Apple Silicon.
 
-For the full research story — including why subjective difficulty labels failed, why learned tier-selection collapsed to a rule layer, the 4-model decomposition experiment, MLX Metal cache fragmentation findings ([eval/sidecar_memory_audit.md](eval/sidecar_memory_audit.md)), and deterministic outcome capture ([eval/outcome_capture_design.md](eval/outcome_capture_design.md)) — see **[DESIGN.md](DESIGN.md)**.
+For the full research story (including why subjective difficulty labels failed, why learned tier-selection collapsed to a rule layer, the 4-model decomposition experiment, MLX Metal cache fragmentation findings in [eval/sidecar_memory_audit.md](eval/sidecar_memory_audit.md), and deterministic outcome capture in [eval/outcome_capture_design.md](eval/outcome_capture_design.md)), see **[DESIGN.md](DESIGN.md)**.
 
 ---
 
