@@ -36,7 +36,7 @@ Rovik puts an OpenAI-compatible routing switch in front of your AI apps or agent
 - [1. Quick Start (5 minutes)](#1-quick-start-5-minutes)
 - [2. Run It in Your Agent](#2-run-it-in-your-agent)
 - [3. Bring Your Own Data (Training on Your Prompts)](#3-bring-your-own-data-training-on-your-prompts)
-- [Docker (experimental — any OS)](#docker-experimental--any-os)
+- [Docker (any OS)](#docker-any-os)
 - [4. Reference Local Model Setups](#4-reference-local-model-setups)
 - [5. Configuration, Privacy & Fail-Safe](#5-configuration-privacy--fail-safe)
 - [6. Results & Design Deep-Dive](#6-results--design-deep-dive)
@@ -278,7 +278,7 @@ Rovik's core finding is that generic classifier leaderboards don't transfer to y
 
 ---
 
-## Docker (experimental — any OS)
+## Docker (any OS)
 
 The full quick start above assumes Apple Silicon (the reference deployment runs MLX). The repo also ships a **container recipe** — `Dockerfile`, `docker-entrypoint.sh`, `docker-compose.yml` — that runs the same router on any host with Docker, including **Windows and Linux** with no code changes to the routing layer:
 
@@ -293,7 +293,7 @@ docker compose build && docker compose up -d
 # first boot: no checkpoint in the volume -> trains the synthetic toy one, self-contained
 ```
 
-**Status — read before relying on it:** the container recipe is newer than the macOS path and was hardened by a real third-party Windows build (see [docs/docker.md](docs/docker.md) "Verified findings"), but proxy/sidecar health under it is **not yet confirmed end-to-end** — the recipe ships with that stated plainly. Bind rules, secret plumbing (`env_file`, never in a layer), volume-ownership initialization, and the full pitfall list live in [docs/docker.md](docs/docker.md).
+**Status:** Verified on a third-party Linux/Docker host (build, health, startup judge latency probe, local and frontier routing legs, Hermes tool-using agent loop, and the full 87-test suite inside the Linux CPU image); the macOS Apple Silicon path is the author's daily driver. Note that the MLX fast path (~40ms) is macOS-only: Linux and Windows containers run the CPU/PyTorch `laya` backend (which takes ~1.8-2.3s per prediction on CPU, so the default `LAYA_JUDGE_TIMEOUT_S=10` and per-deployment threshold calibration apply - see [calibration-evidence.md](docs/calibration-evidence.md)). Bind rules, secret plumbing (`env_file`, never in a layer), volume-ownership initialization, and the in-container test recipe live in [docs/docker.md](docs/docker.md).
 
 ---
 
@@ -448,7 +448,7 @@ rovik/
     └── demo_batch.py               # batch-judge 10 sample prompts via serving.hook
 ```
 
-Run the unit test suite (no GPU or running sidecar needed):
+Run the unit test suite (87 tests, no GPU or running sidecar needed):
 
 ```bash
 python3 -m unittest discover tests -v

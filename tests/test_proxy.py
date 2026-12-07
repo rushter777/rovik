@@ -736,6 +736,7 @@ class TestAgentLoopToolCallIntegrity(unittest.TestCase):
         self.assertEqual(len(plain["messages"]), 2)
         self.assertEqual(plain["messages"][0]["role"], "system")
         self.assertIn("ROUTING DECISION ID: abc123def456", plain["messages"][0]["content"])
+        self.assertNotIn("\u2014", plain["messages"][0]["content"])
 
         harness_variants = [
             {"tools": [{"type": "function", "function": {"name": "ls"}}], "messages": [{"role": "user", "content": "ls"}]},

@@ -1,9 +1,6 @@
 # Rovik in Docker
 
-**Status: authored 2026-11-28, UNTESTED** — written on a Docker-less mac (Docker
-was deliberately purged from that machine). The first person to `docker compose
-up` on a real host owns the verification pass; until then, treat every command
-below as a best-evidence draft, not a receipt.
+**Status: third-party verified on Linux/Docker** - verified on a real Linux/Docker host (container build, health, `1.79s` startup judge latency probe, local routing and frontier escalation with GPT-6 Luna, Hermes agent tool-call loop, and the full 87-test unit suite in-container). The macOS Apple Silicon (MLX) path is the author's daily driver; the MLX fast path is macOS-only, while Docker runs the CPU/PyTorch `laya` backend.
 
 ## Why Docker, and why ONE container
 
@@ -84,50 +81,57 @@ checkpoint yet, it builds the documented synthetic toy checkpoint (README
 self-contained. Bring your own trained checkpoint by dropping it into the
 `rovik-checkpoints` volume and pointing `LAYA_MODEL_PATH` at it.
 
-## Open questions (verify on real hardware)
+## Runtime notes (verified behavior)
 
-- **Checkpoint format under the CPU backend.** The `laya` PyPI package loads
-  classic-encoder checkpoints from the HF Hub (`convaiinnovations/laya`).
-  Whether a local `LAYA_MODEL_PATH` checkpoint directory (as produced by
-  `pipeline/train_rlcd.py` / the MLX path) loads as-is under the CPU backend
-  — or needs an export/Hub-id step — is unverified. First boot's synthetic
-  train answers it empirically: if that works, your own checkpoint in the same
-  format works.
-- **`rovik start` wait & startup latency probe** — `docker-entrypoint.sh`
+- **Checkpoint format under the CPU backend.** Local `LAYA_MODEL_PATH`
+  checkpoint directories produced by `pipeline/train_rlcd.py` (including first
+  boot's synthetic toy checkpoint) load and serve as-is under the Linux CPU
+  `laya` backend, though clamped-temperature warnings still apply so
+  per-deployment threshold sweeps are mandatory (see
+  [calibration-evidence.md](calibration-evidence.md)).
+- **`rovik start` wait & startup latency probe** - `docker-entrypoint.sh`
   runs `python -m rovik start --skip-preflight --timeout "${ROVIK_START_TIMEOUT:-90}"`
   so `rovik start` waits for the in-container sidecar and proxy `/health`
   endpoints, runs the startup judge latency probe, and logs `Judge probe: ...`
   (and any timeout warnings) to `docker logs rovik` without blocking on
   external siblings.
-- Preflight skip also skips checkpoint sanity checks — run
+- Preflight skip also skips checkpoint sanity checks - run
   `python -m rovik config` inside the container if you want the look.
 
-## Verified findings (real CPU-container build, 2026-11-28)
+## Verified findings (Windows build 2026-11-28 + Linux E2E validation 2026-12)
 
-A third-party deployment on a Windows laptop (i7-13700 / RTX 3060, Docker
-Desktop) exercised the first real build of this recipe. Three fixes landed
-from that run — treat these as build-verified, unlike the rest of this draft:
-
-1. **`.dockerignore` must NOT exclude `data/`** — the entrypoint needs
-   `data/synthetic/` for the first-boot toy checkpoint, and `COPY data ./data`
-   fails the build if the directory is ignored. Only live artifacts
-   (`data/*.log`, `data/*.pid`, `data/proxy_log.jsonl`, `data/*.json`) stay out.
-2. **`pipeline/train_rlcd.py` called `torch.mps.empty_cache()` unguarded** —
-   a hard crash on any CPU-only backend ("Cannot execute emptyCache() without
-   MPS backend"). Now guarded behind `torch.backends.mps.is_available()`.
-   The toy-smoke-run in a CPU container doubles as the cross-platform
-   regression test for this.
-3. **`/app/checkpoints` must exist and be `rovik`-owned in the image** —
-   Docker initializes an empty named volume with the image mount point's
-   ownership; without the `mkdir + chown` the volume mounts root-owned and
-   first-boot training dies with `PermissionError`, restart-looping the
-   container.
+1. A third-party Windows Docker Desktop build (i7-13700 / RTX 3060) surfaced three setup fixes now baked into the recipe:
+   - **`.dockerignore` must NOT exclude `data/`** - the entrypoint needs `data/synthetic/` for the first-boot toy checkpoint, and `COPY data ./data` fails if excluded. Keep only live runtime artifacts out.
+   - **`pipeline/train_rlcd.py` must guard `torch.mps.empty_cache()`** behind `torch.backends.mps.is_available()` for CPU-only backends.
+   - **`/app/checkpoints` must exist and be `rovik`-owned in the image** so Docker initializes the named volume writable by uid 1000.
+2. Subsequent third-party validation on a real Linux/Docker host confirmed the full stack on `1e3df1e`: startup latency probe logged (`Judge probe: 1.79s`), local and frontier routing both succeeded with clean `proxy_log.jsonl` receipts (`decision_id=6bdc0e09f1b5`), Hermes tool loops passed end-to-end, and all 87 unit tests passed inside the Linux CPU image.
 
 Also confirmed environmental, no code change: host port 8788 may conflict
 (`ROVIK_PORT=18788` worked), and a stale same-name container blocks
 `docker compose up -d` until removed.
 
-## Smoke test (once on real hardware)
+## Running the unit test suite in-container
+
+`tests/` is intentionally not baked into the runtime Docker image. Keep two pitfalls in mind when running the suite inside the container:
+
+1. **Avoid `docker compose run` while the service is up:** if your Compose setup assigns a fixed service IP (for example `10.254.254.3` on a custom Docker network), `docker compose run` collides on that static IPv4 address while the main `rovik` container is running. Either `exec` into the running container or stop it before using `docker compose run`.
+2. **Clear Compose runtime env vars:** settings injected for the live container (`ROVIK_ESC_ENABLED`, `ROVIK_LOCAL_URL`, `LAYA_THRESH_HARD`, `LAYA_JUDGE_TIMEOUT_S`, etc.) leak into test expectations unless you run `unittest` under a clean environment (`env -i`).
+
+Copy `tests/` to a temporary path inside the running container, run with a stripped environment, and remove the temp directory afterward (all 87 tests should pass):
+
+```bash
+docker cp ./tests rovik:/tmp/rovik-tests
+docker compose exec -T rovik env -i \
+  PATH=/usr/local/bin:/usr/bin:/bin \
+  HOME=/home/rovik \
+  PYTHONPATH=/app \
+  python3 -m unittest discover -s /tmp/rovik-tests -p "test_*.py" -v
+docker compose exec -T rovik rm -rf /tmp/rovik-tests
+```
+
+If you prefer a one-off container, stop the service first (`docker compose stop rovik`) and mount `./tests` read-only with the same `env -i` wrapper.
+
+## Smoke test (post-deploy check)
 
 ```bash
 docker compose build

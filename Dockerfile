@@ -1,9 +1,9 @@
 # Rovik in a container — ONE container running the managed lifecycle:
 # proxy (:8788) + Laya CPU sidecar (:8777) as children of docker-entrypoint.sh.
 #
-# UNTESTED AS OF WRITING (2026-11-28): authored on macOS, which has no Docker
-# (deliberately purged). First build/run must be verified on a real Docker
-# host. See docs/docker.md.
+# Verified end-to-end on a third-party Linux/Docker host (build, health,
+# startup judge probe, local + frontier routing, Hermes tool loop, and
+# full 87-test suite in-container). See docs/docker.md.
 #
 # Design (single container — see docs/docker.md and rovik-router-ops):
 # - Both services in ONE container => the repo's loopback defaults become

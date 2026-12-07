@@ -1,5 +1,5 @@
 # Rovik in Docker — ONE container running the managed lifecycle.
-# UNTESTED (2026-11-28) — authored on a Docker-less mac. See docs/docker.md.
+# Verified on a third-party Linux/Docker host; see docs/docker.md.
 #
 # Harnesses (e.g. a Hermes container) on the same network use:
 #     http://rovik:8788/v1

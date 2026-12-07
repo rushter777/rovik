@@ -379,7 +379,7 @@ def _thread_decision_id(payload, decision_id):
     if _needs_harness(payload):
         return
     msgs = copy.deepcopy(payload.get("messages") or [])
-    stanza = f"ROUTING DECISION ID: {decision_id} — include this id in any follow-up metadata."
+    stanza = f"ROUTING DECISION ID: {decision_id} - include this id in any follow-up metadata."
     # Insert at position 0 so it's the first context the model sees.
     msgs.insert(0, {"role": "system", "content": stanza})
     payload["messages"] = msgs
