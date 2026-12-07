@@ -27,6 +27,7 @@ Env:
     ROVIK_LOCAL_URL             (default http://127.0.0.1:8081/v1/chat/completions)
     ROVIK_LOCAL_MODEL           (default local-35b)
     ROVIK_JUDGE_URL             (default http://127.0.0.1:8777/predict; falls back to LAYA_SIDECAR_URL)
+    LAYA_JUDGE_TIMEOUT_S        (default 10 — judge HTTP timeout in seconds)
     ROVIK_ESC_URL               (default https://openrouter.ai/api/v1/chat/completions)
     ROVIK_ESC_MODEL             (default z-ai/glm-5.3 — swap frontier providers without code changes)
     ROVIK_ESC_KEYNAME           (default OPENROUTER_API_KEY — env var holding the key)
@@ -99,6 +100,53 @@ LOG_FILE = os.path.join(LOG_DIR, "proxy_log.jsonl")
 # 🟢/⚡ tag regardless of exact text, so old tags never poison context.
 TAG_LOCAL = os.environ.get("ROVIK_TAG_LOCAL", "[🟢 LOCAL · 35B-A3B]")
 TAG_ESC = os.environ.get("ROVIK_TAG_ESC", "[⚡ ESCALATED · GLM 5.3]")
+
+# Frontier (cloud) calls are OPT-IN. With ROVIK_ESC_ENABLED unset/0 (default),
+# no request ever leaves for the frontier endpoint: hard prompts, judge
+# failures, and local-model failures all fail loud and local instead of
+# touching the paid tier. Set ROVIK_ESC_ENABLED=1 to allow escalation.
+ESC_ENABLED = os.environ.get("ROVIK_ESC_ENABLED", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+# Prompt excerpts in proxy_log.jsonl are OFF by default; decisions stay
+# attributable via the truncated sha256 without storing user text.
+LOG_TASK_TEXT = os.environ.get("ROVIK_LOG_TASK_TEXT", "0").strip().lower() in (
+    "1", "true", "yes", "on",
+)
+# Reject request bodies above this many MB before any routing work.
+MAX_BODY_BYTES = int(
+    float(os.environ.get("ROVIK_MAX_BODY_MB", "16")) * 1024 * 1024
+)
+
+
+class _BodyTooLarge(Exception):
+    """Request body exceeded MAX_BODY_BYTES while being read."""
+
+
+async def _read_payload(request):
+    """Read the JSON payload, enforcing the byte cap on actual bytes received.
+
+    Content-Length is checked early in chat() for cheap rejection, but a
+    missing or lying header must not bypass the limit: when the request
+    exposes a body stream, we count bytes as they arrive and refuse to
+    buffer (or parse) more than MAX_BODY_BYTES. Test stubs without a
+    stream fall back to request.json().
+    """
+    stream = getattr(request, "stream", None)
+    if callable(stream):
+        buf = bytearray()
+        async for chunk in stream():
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            buf.extend(chunk)
+            if len(buf) > MAX_BODY_BYTES:
+                raise _BodyTooLarge(len(buf))
+        if buf:
+            try:
+                return json.loads(bytes(buf))
+            except ValueError:
+                return await request.json()
+    return await request.json()
 
 ESC_FAILURE_POLICY = "fail-loud"
 
@@ -305,8 +353,8 @@ def _strip_tags_from_history(payload):
 
 
 def _needs_harness(payload):
-    """True if the request involves Hermes tool machinery → pass through."""
-    if payload.get("tools"):
+    """True if the request involves agent/Hermes tool machinery → pass through."""
+    if payload.get("tools") or payload.get("functions") or payload.get("tool_choice"):
         return True
     for m in payload.get("messages") or []:
         if not isinstance(m, dict):
@@ -323,17 +371,49 @@ def _needs_harness(payload):
 
 
 def _thread_decision_id(payload, decision_id):
-    """Inject *decision_id* into the payload so downstream workers can echo it back.
+    """Inject *decision_id* into plain chat payloads so downstream workers can echo it back.
 
-    Writes a system message at the top of the messages list — this is the most
-    reliable surface because it survives all transports (HTTP headers may be
-    stripped by intermediaries, but a system-prompt stanza always reaches the model).
+    Skipped for tool/harness traffic (`_needs_harness`) because prepending a foreign
+    system stanza mid-agent-loop destabilizes tool-using sessions.
     """
+    if _needs_harness(payload):
+        return
     msgs = copy.deepcopy(payload.get("messages") or [])
-    stanza = f"ROUTING DECISION ID: {decision_id} — include this id in any follow-up metadata."
+    stanza = f"ROUTING DECISION ID: {decision_id} - include this id in any follow-up metadata."
     # Insert at position 0 so it's the first context the model sees.
     msgs.insert(0, {"role": "system", "content": stanza})
     payload["messages"] = msgs
+
+
+def _apply_route_tag(resp, tag):
+    """Prepend *tag* to non-streaming assistant text only when genuine text is present.
+
+    Leaves tool-call replies and null/empty/whitespace content unmodified so agent
+    harnesses never receive fabricated assistant text.
+    """
+    if not tag or not isinstance(resp, dict):
+        return
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+        return
+    msg = choices[0].get("message")
+    if not isinstance(msg, dict):
+        return
+    if msg.get("tool_calls") or msg.get("function_call"):
+        return
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip():
+        msg["content"] = f"{tag}\n{content}"
+
+
+def _should_tag_delta(delta) -> bool:
+    """Return True only when *delta* carries genuine assistant text and no tool calls."""
+    if not isinstance(delta, dict):
+        return False
+    if delta.get("tool_calls") or delta.get("function_call"):
+        return False
+    content = delta.get("content")
+    return isinstance(content, str) and bool(content.strip())
 
 
 def _judge(task_text):
@@ -371,6 +451,53 @@ def _decide_route(
     return ("local-harness" if has_harness else "local", TAG_LOCAL, None)
 
 
+def _attach_fallback_metadata(
+    resp,
+    *,
+    decision_id: str,
+    decision: str,
+    rule: str | None,
+    fallback_reason: str | None,
+) -> dict | None:
+    """Attach non-intrusive fallback metadata to non-streaming replies when fail-safe fired.
+
+    Leaves normal (non-fallback) replies completely untouched so tool-call responses
+    remain byte-faithful. When fail-safe fires (e.g. judge timeout -> local), records
+    the reason plus whether the fallback model returned empty content (e.g. at max_tokens).
+    """
+    if not rule or not isinstance(resp, dict):
+        return None
+    choices = resp.get("choices")
+    choice0 = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else {}
+    msg = choice0.get("message") if isinstance(choice0.get("message"), dict) else {}
+    content = msg.get("content")
+    has_tools = bool(msg.get("tool_calls") or msg.get("function_call"))
+    empty_reply = (not has_tools) and (not isinstance(content, str) or not content.strip())
+    meta = {
+        "decision_id": decision_id,
+        "decision": decision,
+        "fallback": True,
+        "rule": rule,
+        "fallback_reason": fallback_reason or rule,
+        "empty_reply": empty_reply,
+        "finish_reason": choice0.get("finish_reason"),
+    }
+    resp["rovik"] = meta
+    return meta
+
+
+def _reply_headers(
+    decision_id: str,
+    rule: str | None = None,
+    fallback_reason: str | None = None,
+) -> dict[str, str]:
+    headers = {"X-Rovik-Decision-Id": decision_id}
+    if rule:
+        headers["X-Rovik-Route-Rule"] = rule
+        headers["X-Rovik-Fallback-Reason"] = fallback_reason or rule
+    return headers
+
+
 def _log(rec):
     try:
         os.makedirs(os.path.dirname(LOG_FILE), exist_ok=True)
@@ -388,7 +515,9 @@ def health():
         "proxy": "rovik",
         "local": LOCAL_URL,
         "judge": JUDGE_URL,
+        "judge_timeout_s": laya_hook.get_judge_timeout_s(),
         "fallback_route": FALLBACK_ROUTE,
+        "esc_enabled": ESC_ENABLED,
         "esc_failure_policy": ESC_FAILURE_POLICY,
         "esc_key": key_summary,
         "warnings": warnings_list,
@@ -403,7 +532,31 @@ def models():
 
 @app.post("/v1/chat/completions")
 async def chat(request: Request):
-    payload = await request.json()
+    # Cheap body cap before any routing work (headers may be absent on stubs).
+    headers = getattr(request, "headers", None)
+    clen = None
+    if headers is not None:
+        try:
+            clen = int(headers.get("content-length", "") or 0)
+        except (TypeError, ValueError):
+            clen = None
+    if clen and clen > MAX_BODY_BYTES:
+        return JSONResponse(
+            {"error": {
+                "message": f"rovik proxy: request body {clen} bytes exceeds the "
+                           f"{MAX_BODY_BYTES}-byte limit (ROVIK_MAX_BODY_MB)",
+                "type": "proxy_error"}},
+            status_code=413)
+    try:
+        payload = await _read_payload(request)
+    except _BodyTooLarge as e:
+        return JSONResponse(
+            {"error": {
+                "message": f"rovik proxy: request body exceeded the "
+                           f"{MAX_BODY_BYTES}-byte limit (ROVIK_MAX_BODY_MB) "
+                           f"while reading {e.args[0]} bytes",
+                "type": "proxy_error"}},
+            status_code=413)
     messages = payload.get("messages") or []
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
@@ -417,7 +570,9 @@ async def chat(request: Request):
         # 0. Route decision
         has_harness = _needs_harness(payload)
         task = task_text_raw
-        rec["task"] = task[:200]
+        if LOG_TASK_TEXT:
+            rec["task"] = task[:200]
+        laya_hook.clear_last_error()
         try:
             p_hard, flag, source = _judge(task)
         except Exception:
@@ -426,10 +581,30 @@ async def chat(request: Request):
         decision, tag, rule = _decide_route(has_harness, p_hard, flag, source)
         rec["decision"] = decision
         rec["routed_to"] = "local" if decision in ("local", "local-harness") else "frontier"
+        fallback_reason = None
         if rule:
             rec["rule"] = rule
+            if rule in ("judge-failed-local", "judge-failed-escalate"):
+                hook_err = laya_hook.last_error()
+                fallback_reason = hook_err if hook_err else rule
+                rec["fallback_reason"] = fallback_reason
 
-        # 1. Route (local + local-harness both go to the 35B, tools forwarded)
+        # Frontier is opt-in: hard prompts / judge-escalation never reach a
+        # cloud endpoint unless ROVIK_ESC_ENABLED=1.
+        if decision in ("escalate", "passthrough-harness") and not ESC_ENABLED:
+            rec["rule"] = "frontier-disabled"
+            rec["routed_to"] = "blocked"
+            _log(rec)
+            return JSONResponse(
+                {"error": {
+                    "message": "rovik proxy: frontier escalation is disabled "
+                               "(ROVIK_ESC_ENABLED=0); this request was not sent "
+                               "to the frontier route (judge and local-model URLs "
+                               "still receive what they are configured to)",
+                    "type": "proxy_error"}},
+                status_code=503)
+
+        # 1. Route (local + local-harness both go to tier 1, tools forwarded byte-faithful)
         upstream = None
         esc_key_info = None
         if decision in ("local", "local-harness"):
@@ -437,28 +612,53 @@ async def chat(request: Request):
                 local_payload = _strip_tags_from_history(dict(payload))
                 local_payload["model"] = LOCAL_MODEL
                 local_payload.pop("chat_template_kwargs", None)  # llama-server args differ
-                # Thread outcome-capture key into the request so it can be echoed back.
-                _thread_decision_id(local_payload, decision_id)
+                if not has_harness:
+                    _thread_decision_id(local_payload, decision_id)
                 if not payload.get("stream"):
                     resp = _post(LOCAL_URL, local_payload,
                                  {"Content-Type": "application/json"}, 600)
-                    resp["model"] = "rovik-local-35b"
-                    content = resp["choices"][0]["message"].get("content") or ""
-                    if tag:
-                        resp["choices"][0]["message"]["content"] = f"{tag}\n{content}"
+                    _apply_route_tag(resp, tag)
+                    meta = _attach_fallback_metadata(
+                        resp,
+                        decision_id=decision_id,
+                        decision=decision,
+                        rule=rule,
+                        fallback_reason=fallback_reason,
+                    )
+                    if meta and meta["empty_reply"]:
+                        rec["empty_reply"] = True
                     if isinstance(resp.get("usage"), dict):
                         rec["usage"] = resp["usage"]
                     rec["upstream"] = ["local", LOCAL_URL]
                     rec["answered_by"] = LOCAL_MODEL
                     _log(rec)
-                    return JSONResponse(resp)
+                    return JSONResponse(
+                        resp,
+                        headers=_reply_headers(decision_id, rule, fallback_reason),
+                    )
                 # streaming: fall through to SSE relay with local upstream
                 upstream = ("local", LOCAL_URL, local_payload,
                             {"Content-Type": "application/json"})
                 rec["answered_by"] = LOCAL_MODEL
             except Exception as e:
                 rec["local_error"] = str(e)[:120]
-                rec["rule"] = "local-failed-escalate"
+                if not ESC_ENABLED:
+                    # Local failed AND frontier is disabled: fail loud and local.
+                    rec["rule"] = "local-failed-frontier-disabled"
+                    rec["routed_to"] = "blocked"
+                    _log(rec)
+                    return JSONResponse(
+                        {"error": {
+                            "message": f"rovik proxy: local model failed "
+                                       f"({str(e)[:120]}) and frontier escalation "
+                                       f"is disabled (ROVIK_ESC_ENABLED=0); nothing "
+                                       f"was sent to the frontier route",
+                            "type": "proxy_error"}},
+                        status_code=503)
+                rule = "local-failed-escalate"
+                fallback_reason = "local-failed-escalate"
+                rec["rule"] = rule
+                rec["fallback_reason"] = fallback_reason
                 upstream = None
                 decision = "passthrough-harness" if has_harness else "escalate"
                 rec["decision"] = decision
@@ -470,18 +670,21 @@ async def chat(request: Request):
             esc_payload = _strip_tags_from_history(dict(payload))
             esc_payload["model"] = os.environ.get("ROVIK_ESC_MODEL", "z-ai/glm-5.3")
             esc_payload.pop("chat_template_kwargs", None)  # llama-server-specific
-            # Thread outcome-capture key into the escalation request too.
-            _thread_decision_id(esc_payload, decision_id)
+            if not has_harness:
+                _thread_decision_id(esc_payload, decision_id)
             esc_key_info = _esc_key_info()
             upstream = ("esc", ESC_URL, esc_payload, _esc_headers())
             rec["answered_by"] = "session-model"
 
         kind, up_url, up_payload, up_headers = upstream
         rec["upstream"] = [kind, up_url]
-        if payload.get("stream") and kind == "esc":
-            up_payload.setdefault("stream_options", {})["include_usage"] = True
+        if payload.get("stream") and kind == "esc" and not has_harness:
+            up_payload["stream_options"] = {
+                **(up_payload.get("stream_options") or {}),
+                "include_usage": True,
+            }
 
-        # 3a. Streaming request → SSE relay (chunks relayed verbatim, tag prepended)
+        # 3a. Streaming request → SSE relay (tool-call deltas verbatim; tag genuine text only)
         if payload.get("stream"):
 
             def sse_relay():
@@ -491,20 +694,33 @@ async def chat(request: Request):
                         headers=up_headers)
                     with urllib.request.urlopen(req, timeout=600) as r:
                         tag_sent = False
+                        saw_tool_calls = False
                         for line in r:
                             s = line.decode("utf-8", "replace")
-                            if s.startswith("data: "):
-                                body = s[6:].strip()
+                            if s.startswith("data:"):
+                                prefix = "data: " if s.startswith("data: ") else "data:"
+                                body = s[len(prefix):].strip()
                                 if body and body != "[DONE]":
                                     try:
                                         j = json.loads(body)
-                                        if isinstance(j.get("usage"), dict):
-                                            rec["usage"] = j["usage"]
-                                        d = (j.get("choices") and j["choices"][0].get("delta")) or {}
-                                        if not tag_sent and tag and d.get("content"):
-                                            d["content"] = f"{tag}\n{d['content']}"
-                                            tag_sent = True
-                                            s = "data: " + json.dumps(j) + "\n\n"
+                                        if isinstance(j, dict):
+                                            if isinstance(j.get("usage"), dict):
+                                                rec["usage"] = j["usage"]
+                                            choices = j.get("choices")
+                                            choice0 = (
+                                                choices[0]
+                                                if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+                                                else {}
+                                            )
+                                            d = choice0.get("delta")
+                                            if isinstance(d, dict):
+                                                if d.get("tool_calls") or d.get("function_call"):
+                                                    saw_tool_calls = True
+                                                elif not saw_tool_calls and not tag_sent and tag and _should_tag_delta(d):
+                                                    eol = "\r\n" if s.endswith("\r\n") else ("\n" if s.endswith("\n") else "")
+                                                    d["content"] = f"{tag}\n{d['content']}"
+                                                    tag_sent = True
+                                                    s = prefix + json.dumps(j, ensure_ascii=False) + eol
                                     except ValueError:
                                         pass
                             yield s
@@ -532,7 +748,8 @@ async def chat(request: Request):
 
             return StreamingResponse(sse_relay(), media_type="text/event-stream",
                                      headers={"Cache-Control": "no-cache",
-                                              "X-Accel-Buffering": "no"})
+                                              "X-Accel-Buffering": "no",
+                                              **_reply_headers(decision_id, rule, fallback_reason)})
 
         # 3b. Non-streaming escalation
         try:
@@ -554,13 +771,20 @@ async def chat(request: Request):
                     pass
             raise UpstreamHTTPError(code, msg, body=body) from exc
 
-        if tag:
-            content = resp["choices"][0]["message"].get("content") or ""
-            resp["choices"][0]["message"]["content"] = f"{tag}\n{content}"
+        _apply_route_tag(resp, tag)
+        meta = _attach_fallback_metadata(
+            resp,
+            decision_id=decision_id,
+            decision=decision,
+            rule=rule,
+            fallback_reason=fallback_reason,
+        )
+        if meta and meta["empty_reply"]:
+            rec["empty_reply"] = True
         if isinstance(resp.get("usage"), dict):
             rec["usage"] = resp["usage"]
         _log(rec)
-        return JSONResponse(resp)
+        return JSONResponse(resp, headers=_reply_headers(decision_id, rule, fallback_reason))
 
     except Exception as e:
         # Deliberate fail-loud on escalation/upstream failures (HTTP 502) so auth or provider errors surface cleanly.
@@ -616,7 +840,12 @@ def stats():
         "savings_usd_est": round(savings, 4),
         "price_per_mtok_assumed": PRICE_PER_MTOK,
         "basis": "savings = tokens answered locally x frontier price; usage captured from upstream responses",
-        "recent": routed[-10:],
+        # Belt-and-suspenders: old logs written before the excerpt default
+        # may still carry a "task" field — never surface it in public stats.
+        "recent": [
+            {k: v for k, v in r.items() if k not in ("task",)}
+            for r in routed[-10:]
+        ],
     }
 
 

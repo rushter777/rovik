@@ -5,11 +5,13 @@ Contract under test (matches laya_sidecar.py as fixed 2026-09-24):
   apply() -> dispatch config; answers are dicts with a "noul" scalar.
 """
 
+import io
 import json
 import os
 import sys
 import unittest
 import unittest.mock
+import urllib.error
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from threading import Thread
 
@@ -197,6 +199,58 @@ class TestConstants(unittest.TestCase):
         self.assertFalse(cfg["difficulty_flag"])
         self.assertIsNone(cfg["p_hard"])
         self.assertTrue(cfg["tools"]["file"])  # fail-open unchanged
+
+
+class TestTimeoutConfig(unittest.TestCase):
+    def tearDown(self):
+        laya_hook.clear_last_error()
+
+    def test_default_and_env_override_and_invalid_values(self):
+        env_clean = {k: v for k, v in os.environ.items() if k != "LAYA_JUDGE_TIMEOUT_S"}
+        with unittest.mock.patch.dict(os.environ, env_clean, clear=True), \
+                unittest.mock.patch.object(laya_hook, "_TIMEOUT_S", laya_hook.DEFAULT_TIMEOUT_S):
+            self.assertEqual(laya_hook.get_judge_timeout_s(), 10.0)
+
+        seen_timeouts = []
+
+        class _Resp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"answers":{"tools_file":{"noul":0.2}}}'
+
+        def fake_urlopen(req, timeout=None):
+            seen_timeouts.append(timeout)
+            return _Resp()
+
+        with unittest.mock.patch.dict(os.environ, {"LAYA_JUDGE_TIMEOUT_S": "4.5"}, clear=False), \
+                unittest.mock.patch.object(laya_hook.urllib.request, "urlopen", side_effect=fake_urlopen):
+            res = laya_hook.judge("hello")
+        self.assertIsNotNone(res)
+        self.assertEqual(seen_timeouts, [4.5])
+        self.assertIsNone(laya_hook.last_error())
+
+        for bad in ("abc", "-1", "0"):
+            with unittest.mock.patch.dict(os.environ, {"LAYA_JUDGE_TIMEOUT_S": bad}, clear=False), \
+                    unittest.mock.patch.object(laya_hook, "_TIMEOUT_S", laya_hook.DEFAULT_TIMEOUT_S):
+                self.assertEqual(laya_hook.get_judge_timeout_s(), 10.0)
+
+    def test_last_error_tracks_timeout_and_unreachable(self):
+        with unittest.mock.patch.object(laya_hook.urllib.request, "urlopen", side_effect=TimeoutError("slow")):
+            self.assertIsNone(laya_hook.judge("hello"))
+        self.assertEqual(laya_hook.last_error(), "judge-timeout")
+
+        with unittest.mock.patch.object(
+            laya_hook.urllib.request, "urlopen", side_effect=urllib.error.URLError("connection refused")
+        ):
+            self.assertIsNone(laya_hook.judge("hello"))
+        self.assertEqual(laya_hook.last_error(), "judge-unreachable")
 
 
 if __name__ == "__main__":

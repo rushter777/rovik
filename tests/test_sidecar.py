@@ -36,7 +36,6 @@ def _install_sidecar_stubs():
 
         class _JSONResponse:
             def __init__(self, content=None, status_code=200, **kwargs):
-                self.content = content
                 self.status_code = status_code
                 self.body = json.dumps(content).encode("utf-8")
 

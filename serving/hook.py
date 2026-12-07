@@ -1,13 +1,14 @@
 """
-Laya hook — stdlib-only client for the Laya MLX sidecar.
+Laya hook — stdlib-only client for the Laya sidecar.
 
 Provides two public functions:
 
-    judge(task_text, sidecar_url=None) -> dict | None
+    judge(task_text, sidecar_url=None, timeout_s=None) -> dict | None
         POSTs task_text to sidecar_url (defaults to _SIDECAR_URL,
         http://127.0.0.1:8777/predict) with the fixed question set.  On ANY
         failure (connection refused, timeout, 5xx, bad JSON) returns None —
-        never raises, never blocks the caller.
+        never raises, never blocks the caller.  Timeout defaults to
+        LAYA_JUDGE_TIMEOUT_S (10s, conservative for CPU containers).
 
     apply(decisions) -> dict
         Describes the dispatch configuration derived from a judge()
@@ -35,6 +36,9 @@ from __future__ import annotations
 
 import json
 import os
+import socket
+import threading
+import urllib.error
 import urllib.request
 
 # ---------------------------------------------------------------------------
@@ -81,15 +85,54 @@ QUESTION_SET = {
 # ---------------------------------------------------------------------------
 
 _SIDECAR_URL = os.environ.get("LAYA_SIDECAR_URL", "http://127.0.0.1:8777/predict")
-_TIMEOUT_S = 2
+DEFAULT_TIMEOUT_S = 10.0
+_STATE = threading.local()
 
 
-def judge(task_text: str, sidecar_url: str | None = None) -> dict | None:
+def _parse_timeout(raw: str | None, fallback: float = DEFAULT_TIMEOUT_S) -> float:
+    if not raw or not str(raw).strip():
+        return fallback
+    try:
+        val = float(str(raw).strip())
+        return val if val > 0 else fallback
+    except ValueError:
+        return fallback
+
+
+_TIMEOUT_S = _parse_timeout(os.environ.get("LAYA_JUDGE_TIMEOUT_S"), DEFAULT_TIMEOUT_S)
+
+
+def get_judge_timeout_s() -> float:
+    """Return effective judge timeout in seconds (LAYA_JUDGE_TIMEOUT_S or _TIMEOUT_S)."""
+    raw = os.environ.get("LAYA_JUDGE_TIMEOUT_S", "").strip()
+    if raw:
+        return _parse_timeout(raw, _TIMEOUT_S)
+    return float(_TIMEOUT_S)
+
+
+def clear_last_error() -> None:
+    """Reset the thread-local error code recorded by the previous judge() call."""
+    _STATE.last_error = None
+
+
+def last_error() -> str | None:
+    """Return the failure reason code from the most recent judge() call, or None."""
+    return getattr(_STATE, "last_error", None)
+
+
+def judge(
+    task_text: str,
+    sidecar_url: str | None = None,
+    timeout_s: float | None = None,
+) -> dict | None:
     """Send task_text to the Laya sidecar and return the answers dict.
 
     Returns None on any failure (connection refused, timeout, HTTP error,
-    malformed JSON).  Never raises and never blocks the caller.
+    malformed JSON), recording a machine-readable reason via last_error().
+    Never raises and never blocks past LAYA_JUDGE_TIMEOUT_S.
     """
+    clear_last_error()
+    eff_timeout = float(timeout_s) if timeout_s is not None else get_judge_timeout_s()
     try:
         url = sidecar_url or _SIDECAR_URL
         body = json.dumps({"state": task_text, "questions": QUESTION_SET}).encode("utf-8")
@@ -99,12 +142,32 @@ def judge(task_text: str, sidecar_url: str | None = None) -> dict | None:
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(req, timeout=_TIMEOUT_S) as resp:
+        with urllib.request.urlopen(req, timeout=eff_timeout) as resp:
             if resp.status != 200:
+                _STATE.last_error = f"judge-http-{resp.status}"
                 return None
             raw = json.loads(resp.read().decode("utf-8"))
             return raw.get("answers", raw)
+    except urllib.error.HTTPError as exc:
+        try:
+            _STATE.last_error = f"judge-http-{exc.code}"
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        return None
+    except (TimeoutError, socket.timeout):
+        _STATE.last_error = "judge-timeout"
+        return None
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            _STATE.last_error = "judge-timeout"
+        else:
+            _STATE.last_error = "judge-unreachable"
+        return None
     except Exception:
+        _STATE.last_error = "judge-error"
         return None
 
 

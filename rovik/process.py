@@ -13,6 +13,7 @@ import urllib.request
 
 from rovik.config import REPO_ROOT, detect_env_overrides, diagnose_key_source
 from rovik.preflight import format_preflight, run_preflight
+from serving.hook import QUESTION_SET, get_judge_timeout_s
 
 
 def get_log_dir() -> str:
@@ -33,20 +34,28 @@ def log_file_path(service: str, log_dir: str | None = None) -> str:
     return os.path.join(base, f"{service}.log")
 
 
+def _probe_host(host: str) -> str:
+    """Map wildcard bind addresses to loopback for local HTTP probes."""
+    return "127.0.0.1" if host in ("", "0.0.0.0", "::", "[::]") else host
+
+
 def get_endpoints() -> dict[str, str | int]:
     """Resolve sidecar and proxy bind endpoints from current environment."""
     sidecar_host = os.environ.get("LAYA_SIDECAR_HOST", "127.0.0.1").strip() or "127.0.0.1"
     sidecar_port = int(os.environ.get("LAYA_SIDECAR_PORT", "8777").strip() or "8777")
     proxy_host = os.environ.get("ROVIK_PROXY_HOST", "127.0.0.1").strip() or "127.0.0.1"
     proxy_port = int(os.environ.get("ROVIK_PROXY_PORT", "8788").strip() or "8788")
+    sidecar_probe = _probe_host(sidecar_host)
+    proxy_probe = _probe_host(proxy_host)
     return {
         "sidecar_host": sidecar_host,
         "sidecar_port": sidecar_port,
-        "sidecar_health_url": f"http://{sidecar_host}:{sidecar_port}/health",
+        "sidecar_health_url": f"http://{sidecar_probe}:{sidecar_port}/health",
+        "sidecar_predict_url": f"http://{sidecar_probe}:{sidecar_port}/predict",
         "proxy_host": proxy_host,
         "proxy_port": proxy_port,
-        "proxy_health_url": f"http://{proxy_host}:{proxy_port}/health",
-        "proxy_stats_url": f"http://{proxy_host}:{proxy_port}/stats",
+        "proxy_health_url": f"http://{proxy_probe}:{proxy_port}/health",
+        "proxy_stats_url": f"http://{proxy_probe}:{proxy_port}/stats",
         "proxy_base_url": f"http://{proxy_host}:{proxy_port}/v1",
         "proxy_dashboard_url": f"http://{proxy_host}:{proxy_port}/",
     }
@@ -261,6 +270,45 @@ def _wait_for_service(
     return None, f"{service} did not become healthy within {timeout_s:.1f}s ({last_err}). Log ({log_path}):\n{_tail_log(log_path)}"
 
 
+def _measure_judge_latency(predict_url: str, timeout_s: float) -> tuple[float | None, str | None]:
+    """Run one demanding /predict probe and return (elapsed_seconds, error_or_None)."""
+    probe_body = json.dumps(
+        {
+            "state": (
+                "Investigate intermittent HTTP 503 errors across two services, "
+                "inspect logs, choose a fix, and run tests to verify."
+            ),
+            "questions": QUESTION_SET,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        predict_url,
+        data=probe_body,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    probe_budget = max(float(timeout_s) * 1.5, 15.0)
+    t0 = time.monotonic()
+    try:
+        with urllib.request.urlopen(req, timeout=probe_budget) as resp:
+            resp.read()
+            elapsed = time.monotonic() - t0
+            if resp.status != 200:
+                return elapsed, f"HTTP {resp.status}"
+            return elapsed, None
+    except urllib.error.HTTPError as exc:
+        elapsed = time.monotonic() - t0
+        try:
+            return elapsed, f"HTTP {exc.code}: {exc.reason}"
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+    except Exception as exc:
+        return time.monotonic() - t0, str(exc)
+
+
 def _startup_env_warnings() -> list[str]:
     warnings_list: list[str] = []
     key_name = os.environ.get("ROVIK_ESC_KEYNAME", "OPENROUTER_API_KEY").strip()
@@ -285,7 +333,9 @@ def start_services(
     print_fn=print,
 ) -> int:
     """Preflight and launch backgrounded sidecar and proxy processes."""
-    if not skip_preflight:
+    env_skip = os.environ.get("ROVIK_SKIP_PREFLIGHT", "").strip().lower() in ("1", "true", "yes")
+    effective_skip = skip_preflight or env_skip
+    if not effective_skip:
         res = run_preflight(check_serving=True)
         if not res.ok:
             print_fn("Rovik preflight failed — refusing to start:")
@@ -299,7 +349,7 @@ def start_services(
     os.makedirs(log_dir, exist_ok=True)
     ep = get_endpoints()
     child_env = dict(base_env) if base_env is not None else os.environ.copy()
-    if skip_preflight:
+    if effective_skip:
         child_env["ROVIK_SKIP_PREFLIGHT"] = "1"
 
     # 1. Start Laya sidecar
@@ -408,6 +458,33 @@ def start_services(
             for w in h.get("warnings") or []:
                 if w not in all_warnings:
                     all_warnings.append(w)
+
+    judge_timeout_s = float(
+        proxy_health.get("judge_timeout_s")
+        if isinstance(proxy_health, dict) and proxy_health.get("judge_timeout_s") is not None
+        else get_judge_timeout_s()
+    )
+    if wait and isinstance(sidecar_health, dict) and sidecar_health.get("ok"):
+        probe_s, probe_err = _measure_judge_latency(str(ep["sidecar_predict_url"]), judge_timeout_s)
+        if probe_err:
+            all_warnings.append(
+                f"Judge startup latency probe failed ({probe_err}); check LAYA_JUDGE_TIMEOUT_S={judge_timeout_s:g}s."
+            )
+        elif probe_s is not None:
+            print_fn(f"  Judge probe: {probe_s:.2f}s (LAYA_JUDGE_TIMEOUT_S={judge_timeout_s:g}s)")
+            if probe_s >= judge_timeout_s:
+                suggested = max(5, int(probe_s * 2) + 1)
+                all_warnings.append(
+                    f"Judge probe took {probe_s:.2f}s, exceeding LAYA_JUDGE_TIMEOUT_S={judge_timeout_s:g}s — "
+                    f"live requests will hit fail-safe fallback. Raise LAYA_JUDGE_TIMEOUT_S (e.g. {suggested}) in rovik.env."
+                )
+            elif probe_s >= 0.7 * judge_timeout_s:
+                suggested = max(5, int(probe_s * 2) + 1)
+                all_warnings.append(
+                    f"Judge probe took {probe_s:.2f}s (approaching LAYA_JUDGE_TIMEOUT_S={judge_timeout_s:g}s). "
+                    f"Consider raising LAYA_JUDGE_TIMEOUT_S (e.g. {suggested}) in rovik.env."
+                )
+
     for w in all_warnings:
         print_fn(f"  WARNING: {w}")
 
@@ -505,6 +582,13 @@ def collect_status() -> dict:
             if w not in combined_warnings:
                 combined_warnings.append(w)
 
+    proxy_health_dict = proxy_info.get("health") if isinstance(proxy_info.get("health"), dict) else {}
+    proxy_info["judge_timeout_s"] = float(
+        proxy_health_dict.get("judge_timeout_s")
+        if proxy_health_dict.get("judge_timeout_s") is not None
+        else get_judge_timeout_s()
+    )
+
     return {
         "ok": bool(sidecar_info["ok"] and proxy_info["ok"]),
         "sidecar": sidecar_info,
@@ -547,8 +631,9 @@ def status_services(*, as_json: bool = False, print_fn=print) -> int:
     print_fn(f"  Log: {px['log_file']}")
     if isinstance(px.get("health"), dict):
         ph = px["health"]
+        jt = float(ph.get("judge_timeout_s") if ph.get("judge_timeout_s") is not None else px.get("judge_timeout_s", get_judge_timeout_s()))
         print_fn(
-            f"  Local tier: {ph.get('local')} | Judge: {ph.get('judge')} | "
+            f"  Local tier: {ph.get('local')} | Judge: {ph.get('judge')} (timeout={jt:g}s) | "
             f"Fail-safe: {ph.get('fallback_route')} | Escalation errors: {ph.get('esc_failure_policy', 'fail-loud')}"
         )
         ek = ph.get("esc_key")
@@ -558,6 +643,8 @@ def status_services(*, as_json: bool = False, print_fn=print) -> int:
                 src = f"env-file ({ek['env_file']})"
             print_fn(f"  Frontier key ({ek.get('name', '?')}): source={src}")
     elif px.get("error"):
+        jt = float(px.get("judge_timeout_s", get_judge_timeout_s()))
+        print_fn(f"  Judge timeout: {jt:g}s")
         print_fn(f"  Error: {px['error']}")
 
     if isinstance(info.get("stats"), dict):

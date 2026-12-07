@@ -14,6 +14,7 @@ tier_agreement.jsonl
 
 # Local config & secrets — never commit your configured env or keys
 rovik.env
+rovik.docker.env
 .env
 !rovik.env.example
 

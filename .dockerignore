@@ -1,0 +1,23 @@
+.git
+.gitignore
+.venv
+# data/ IS shipped in the image: docker-entrypoint.sh needs data/synthetic/
+# for the first-boot toy checkpoint. Only live runtime artifacts stay out.
+data/*.log
+data/*.pid
+data/proxy_log.jsonl
+data/*.json
+eval
+tests
+examples
+assets
+checkpoints
+*.log
+*.pid
+rovik.env
+rovik.docker.env
+.env
+# Private corpus — never enters the build context or any image layer.
+data/real/
+__pycache__
+*.pyc
